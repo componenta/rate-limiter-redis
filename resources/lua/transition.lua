@@ -62,7 +62,11 @@ if redis.REDIS_VERSION_NUM < 0x070000 or (#KEYS > 1 and redis.REDIS_VERSION_NUM 
     return err("unsupported")
 end
 
-local time = redis.call("TIME")
+-- TIME is the first Redis command and cannot debit quota. Use pcall so
+-- an ACL or server rejection is a known no-commit failure, not an
+-- unclassified top-level Lua error at the transport boundary.
+local time = redis.pcall("TIME")
+if type(time)~="table" or time.err or #time~=2 then return err("backend") end
 local seconds, micros = number(time[1]), tonumber(time[2])
 if seconds == nil or not micros or micros < 0 or micros >= 1000000
     or seconds > floorDiv(M, 1000) then return err("clock") end

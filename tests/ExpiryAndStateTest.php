@@ -168,3 +168,50 @@ test('decoder rejects malformed headers and policy payloads without changing sto
         }
     }
 });
+
+
+test('oversized and binary-corrupt Redis records cannot be treated as unused quota', function (): void {
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '') {
+        test()->markTestSkipped('Requires real Redis.');
+    }
+    $executor = new RedisSocketExecutor($endpoint);
+    $space = new RedisKeyspace('codec-large:' . bin2hex(random_bytes(12)));
+    $options = new \Componenta\RateLimiter\Redis\RedisBackendOptions(maxRecordBytes: 65536);
+    $backend = new RedisBackend($executor, $space, $options);
+    $policy = new \Componenta\RateLimiter\Policy\SlidingWindowLogPolicy(4, 60000);
+    $key = BucketKey::from('codec-large', 'a');
+    $redisKey = $space->key($key);
+    $state = static fn (): array => $executor->execute(
+        'return {redis.sha1hex(redis.call("GET",KEYS[1])),tostring(redis.call("STRLEN",KEYS[1])),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}',
+        [$redisKey], [], false,
+    );
+    try {
+        expect($backend->consume($key, $policy, 2)->accepted)->toBeTrue();
+        [$valid, $ttl] = $executor->execute(
+            'return {redis.call("GET",KEYS[1]),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}',
+            [$redisKey], [], false,
+        );
+        // Generate the large input server-side. The production RESP parser
+        // does not need to accept arbitrary large administrative replies.
+        foreach ([
+            ['string.rep("x",65537)', []],
+            ['string.rep("x",65536)', []],
+            ['ARGV[1] .. "|" .. string.rep("9",60000)', [$valid]],
+            ['ARGV[1] .. string.char(0)', [$valid]],
+            ['ARGV[1] .. "|" .. string.rep("|",60000)', [$valid]],
+        ] as [$expression, $arguments]) {
+            $script = 'local raw=' . $expression . '; redis.call("SET",KEYS[1],raw,"PX","60000"); return {"ok"}';
+            expect($executor->execute($script, [$redisKey], $arguments, true))->toBe(['ok']);
+            $before = $state();
+            expect(fn () => $backend->inspect($key, $policy))->toThrow(InvalidStoredStateException::class);
+            expect(fn () => $backend->consume($key, $policy, 1))->toThrow(InvalidStoredStateException::class);
+            expect(fn () => $backend->reset($key, $policy))->toThrow(InvalidStoredStateException::class);
+            expect($state())->toBe($before);
+        }
+        $executor->execute('redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}', [$redisKey], [$valid, $ttl], true);
+        expect($backend->inspect($key, $policy)->remaining)->toBe(2);
+    } finally {
+        $executor->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
+    }
+});

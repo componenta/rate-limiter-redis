@@ -42,3 +42,73 @@ test('authenticated restricted Redis users cannot modify unauthorized quotas', f
         $admin->request(['ACL','DELUSER',$user]);
     }
 });
+
+
+test('each denied pre-commit Redis command reports a known failure and preserves state', function (): void {
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '' || getenv('REDIS_TEST_ADMIN') !== '1') {
+        test()->markTestSkipped('Requires disposable Redis and admin opt-in.');
+    }
+
+    $admin = new RespConnection('tcp://' . $endpoint, 1.0, 2.0);
+    $user = 'rl-acl-' . bin2hex(random_bytes(8));
+    $password = bin2hex(random_bytes(16));
+    $space = new RedisKeyspace($user);
+    $a = BucketKey::from('acl', 'a');
+    $b = BucketKey::from('acl', 'b');
+    $policy = new FixedWindowPolicy(4, 60000);
+    $keys = [$space->key($a), $space->key($b)];
+    $atomic = getenv('REDIS_ATOMIC') === '1';
+
+    try {
+        $permissions = ['+eval', '+evalsha', '+time', '+strlen', '+get', '+pexpiretime', '+set', '+del'];
+        if ($atomic) {
+            $permissions[] = '+msetex';
+        }
+        expect($admin->request(['ACL', 'SETUSER', $user, 'on', '>' . $password, '~' . $user . ':*', ...$permissions]))->toBe('OK');
+        $executor = new RedisSocketExecutor($endpoint, username: $user, password: $password);
+        $backend = new \Componenta\RateLimiter\Redis\RedisAtomicBackend($executor, $space);
+        $batch = new \Componenta\RateLimiter\RateLimitBatch(
+            new \Componenta\RateLimiter\RateLimitCharge($a, $policy),
+            new \Componenta\RateLimiter\RateLimitCharge($b, $policy),
+        );
+        expect($backend->consume($a, $policy, 1)->accepted)->toBeTrue();
+        expect($backend->consume($b, $policy, 1)->accepted)->toBeTrue();
+        // Compare both exact bytes and absolute physical deadlines.
+        $state = static fn (): array => [
+            $admin->request(['GET', $keys[0]]),
+            $admin->request(['PEXPIRETIME', $keys[0]]),
+            $admin->request(['GET', $keys[1]]),
+            $admin->request(['PEXPIRETIME', $keys[1]]),
+        ];
+        $before = $state();
+        foreach (['time', 'strlen', 'get', 'pexpiretime'] as $command) {
+            expect($admin->request(['ACL', 'SETUSER', $user, '-' . $command]))->toBe('OK');
+            try {
+                expect(fn () => $backend->consume($a, $policy, 1))->toThrow(BackendFailureException::class);
+                expect(fn () => $backend->inspect($a, $policy))->toThrow(BackendFailureException::class);
+                expect(fn () => $backend->reset($a, $policy))->toThrow(BackendFailureException::class);
+                if ($atomic) {
+                    expect(fn () => $backend->consumeMany($batch))->toThrow(BackendFailureException::class);
+                }
+                expect($state())->toBe($before);
+            } finally {
+                expect($admin->request(['ACL', 'SETUSER', $user, '+' . $command]))->toBe('OK');
+            }
+        }
+        if ($atomic) {
+            expect($admin->request(['ACL', 'SETUSER', $user, '-msetex']))->toBe('OK');
+            try {
+                expect(fn () => $backend->consumeMany($batch))->toThrow(BackendFailureException::class);
+                expect($state())->toBe($before);
+            } finally {
+                expect($admin->request(['ACL', 'SETUSER', $user, '+msetex']))->toBe('OK');
+            }
+        }
+        expect($backend->inspect($a, $policy)->remaining)->toBe(3);
+        expect($backend->inspect($b, $policy)->remaining)->toBe(3);
+    } finally {
+        $admin->request(['DEL', ...$keys]);
+        $admin->request(['ACL', 'DELUSER', $user]);
+    }
+});

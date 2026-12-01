@@ -26,7 +26,7 @@ final class ControlledRedisClock implements RedisScriptExecutorInterface
             $first,
         );
         $script = str_replace(
-            'local time = redis.call("TIME")',
+            'local time = redis.pcall("TIME")',
             'local time = {string.format("%.0f",math.floor(testNow/1000)), string.format("%.0f",(testNow%1000)*1000)}',
             $script,
             $second,

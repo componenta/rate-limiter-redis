@@ -74,3 +74,45 @@ test('real Redis TLS validates CA and peer identity and supports mutual TLS', fu
         $valid->reset($key, $policy);
     }
 });
+
+
+test('an unresponsive TLS peer cannot consume the default PHP socket timeout', function (): void {
+    if (getenv('REDIS_TLS_ENDPOINT') === false || !function_exists('pcntl_fork')) {
+        test()->markTestSkipped('Requires TLS test environment and pcntl.');
+    }
+    $listener = stream_socket_server('tcp://127.0.0.1:0', $errno, $error);
+    if ($listener === false) {
+        throw new RuntimeException('Cannot open TLS timeout fixture.');
+    }
+    $endpoint = stream_socket_get_name($listener, false);
+    $pid = pcntl_fork();
+    if ($pid === -1) {
+        fclose($listener);
+        throw new RuntimeException('Cannot fork TLS timeout fixture.');
+    }
+    if ($pid === 0) {
+        $peer = stream_socket_accept($listener, 3.0);
+        if ($peer === false) {
+            fclose($listener);
+            exit(1);
+        }
+        // Keep TCP alive but deliberately never answer the TLS ClientHello.
+        usleep(2500000);
+        fclose($peer);
+        fclose($listener);
+        exit(0);
+    }
+
+    fclose($listener);
+    try {
+        $executor = new RedisSocketExecutor($endpoint, tls: true, connectTimeout: 0.15, commandTimeout: 1.0);
+        $started = hrtime(true);
+        expectTlsConnectionFailure(fn () => $executor->execute('return {"ok"}', ['tls-timeout'], [], true));
+        $elapsed = (hrtime(true) - $started) / 1e9;
+        // Allow substantial scheduler slack but not a full wait for EOF.
+        expect($elapsed)->toBeLessThan(1.5);
+    } finally {
+        pcntl_waitpid($pid, $status);
+        expect(pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0)->toBeTrue();
+    }
+});
