@@ -528,6 +528,121 @@ function cleanLogBudget(RedisSocketExecutor $transport, RedisKeyspace $space, ar
         array_map(static fn (RateLimitCharge $charge): string => $space->key($charge->key), $charges), [], true);
 }
 
+test('corrupt continuous debt aborts an atomic batch even after an earlier denial', function (bool $gcra): void {
+    [$backend, $clock, $transport, $space] = logBudgetFixture(1024, 4096);
+    $first = RateLimitCharge::from('corrupt-batch', 'first', new FixedWindowPolicy(4, 1000));
+    $policy = $gcra ? new GcraPolicy(3, 12, 5) : new TokenBucketPolicy(3, 12, 5);
+    $continuous = RateLimitCharge::from('corrupt-batch', 'continuous', $policy);
+    $charges = [$first, $continuous];
+    $redisKey = $space->key($continuous->key);
+    $set = static function (string $raw, string $ttl) use ($transport, $redisKey): void {
+        expect($transport->execute(
+            'redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}', [$redisKey], [$raw, $ttl], true,
+        ))->toBe(['ok']);
+    };
+
+    try {
+        expect($backend->consume($first->key, $first->policy, 2)->accepted)->toBeTrue();
+        expect($backend->consume($continuous->key, $policy, 3)->accepted)->toBeTrue();
+        [$original, $ttl] = $transport->execute(
+            'return {redis.call("GET",KEYS[1]),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}', [$redisKey], [], false,
+        );
+        $fields = explode('|', $original);
+
+        // These unreachable debts have canonical encodings, a valid
+        // fingerprint, a consistent logical deadline and enough effective
+        // quota to accept one unit. Ignoring corruption would debit both.
+        foreach ([7, 9] as $debt) {
+            $raw = implode('|', array_replace($fields, [7 => (string) ($clock->ms + 1), 8 => (string) $debt]));
+            $set($raw, $ttl);
+            $before = logBudgetState($transport, $space, $charges);
+            foreach ([
+                new RateLimitBatch($first, $continuous),
+                new RateLimitBatch($continuous, $first),
+                new RateLimitBatch(new RateLimitCharge($first->key, $first->policy, 4), $continuous),
+            ] as $batch) {
+                expect(fn () => $backend->consumeMany($batch))
+                    ->toThrow(\Componenta\RateLimiter\Exception\InvalidStoredStateException::class);
+                expect(logBudgetState($transport, $space, $charges))->toBe($before);
+            }
+            expect($backend->inspect($first->key, $first->policy)->remaining)->toBe(2);
+        }
+
+        // Restoring valid bytes must restore normal all-or-nothing behavior.
+        $set($original, $ttl);
+        $before = logBudgetState($transport, $space, $charges);
+        expect($backend->consumeMany(new RateLimitBatch(...$charges))->accepted)->toBeFalse();
+        expect(logBudgetState($transport, $space, $charges))->toBe($before);
+        ++$clock->ms;
+        $result = $backend->consumeMany(new RateLimitBatch(...$charges));
+        expect($result->accepted)->toBeTrue()
+            ->and(array_map(static fn ($snapshot) => $snapshot->remaining, $result->snapshots))->toBe([1, 1]);
+    } finally {
+        cleanLogBudget($transport, $space, $charges);
+    }
+})->with([false, true]);
+
+test('targeted Lua mutants cannot preserve continuous debt decoder behavior', function (string $needle, string $replacement, bool $valid): void {
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '') {
+        test()->markTestSkipped('Requires real Redis.');
+    }
+    $clock = new TestClock();
+    $clock->ms = (int) (microtime(true) * 1000) + 600000;
+    $transport = new RedisSocketExecutor($endpoint);
+    $space = new RedisKeyspace('debt-mutant:' . bin2hex(random_bytes(12)));
+    $executor = new ControlledRedisClock($transport, $clock);
+    $backend = new RedisBackend($executor, $space);
+    $mutant = new RedisBackend(new MutatedLuaExecutor($executor, $needle, $replacement), $space);
+    $key = BucketKey::from('debt-mutant', 'bucket');
+    $redisKey = $space->key($key);
+    $policy = new TokenBucketPolicy(2, 7, 5);
+    $state = static fn (): array => $transport->execute(
+        'return {redis.call("GET",KEYS[1]),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}', [$redisKey], [], false,
+    );
+    try {
+        expect($backend->consume($key, $policy, 2)->accepted)->toBeTrue();
+        if ($valid) {
+            // Legitimate high-rate sequence: debt 10 -> 8 -> 6.
+            ++$clock->ms;
+            expect($backend->consume($key, $policy, 1)->accepted)->toBeTrue();
+            ++$clock->ms;
+            expect($backend->consume($key, $policy, 1)->accepted)->toBeTrue();
+            $before = $state();
+            expect(explode('|', $before[0])[8])->toBe('6');
+            $snapshot = $backend->inspect($key, $policy);
+            expect([$snapshot->remaining, $snapshot->resetAfterMilliseconds])->toBe([0, 1]);
+            expect(fn () => $mutant->inspect($key, $policy))
+                ->toThrow(\Componenta\RateLimiter\Exception\InvalidStoredStateException::class);
+        } else {
+            // Debt 7 is unreachable even though its gcd, horizon and wire
+            // representation are valid. Both tested mutants accept it.
+            [$raw, $ttl] = $state();
+            $corrupt = implode('|', array_replace(explode('|', $raw), [
+                7 => (string) ($clock->ms + 1),
+                8 => '7',
+            ]));
+            expect($transport->execute(
+                'redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}', [$redisKey], [$corrupt, $ttl], true,
+            ))->toBe(['ok']);
+            $before = $state();
+            expect(fn () => $backend->inspect($key, $policy))
+                ->toThrow(\Componenta\RateLimiter\Exception\InvalidStoredStateException::class);
+            // An arbitrary exception or timeout in the mutant is not a
+            // successful mutation test: require the actual wrong snapshot.
+            $snapshot = $mutant->inspect($key, $policy);
+            expect([$snapshot->remaining, $snapshot->resetAfterMilliseconds])->toBe([0, 1]);
+        }
+        expect($state())->toBe($before);
+    } finally {
+        $transport->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
+    }
+})->with([
+    ['if residual<p.q then', 'if false and residual<p.q then', false],
+    ['if residue>residual or remainder(residual-residue,step)~=0 then', 'if residue>residual then', false],
+    ['local step=p.q-residual', 'local step=p.q', true],
+]);
+
 test('long mixed-policy trace preserves logical expiry and shared physical deadlines', function (): void {
     [$redis, $clock, $transport, $space] = logBudgetFixture(1024, 4096);
     $memory = new InMemoryBackend($clock, 32, 1024);
