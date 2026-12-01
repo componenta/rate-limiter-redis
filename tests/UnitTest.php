@@ -360,3 +360,129 @@ test('equivalent IPv6 endpoint spellings have a canonical socket identity', func
     ['127.0.0.1:6379', '127.0.0.1:6379'],
     ['redis.internal:6379', 'redis.internal:6379'],
 ]);
+
+
+test('accepted counter snapshots must include a complete following window', function (): void {
+    $executor = new RecordingExecutor();
+    $backend = new RedisBackend($executor);
+    $key = BucketKey::from('api', 'counter');
+    $policy = new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(3, 1000);
+    // This could describe previous-window usage at inspection, but it
+    // cannot describe the immediate result of a successful new debit.
+    $executor->reply = ['ok', '1', '0', '2', '1000'];
+    expect(fn () => $backend->consume($key, $policy, 1))->toThrow(IndeterminateOperationException::class);
+    $executor->reply = ['ok', '2', '1000'];
+    expect($backend->inspect($key, $policy)->resetAfterMilliseconds)->toBe(1000);
+    foreach ([1001, 2000] as $valid) {
+        $executor->reply = ['ok', '1', '0', '2', (string) $valid];
+        expect($backend->consume($key, $policy, 1)->snapshot->resetAfterMilliseconds)->toBe($valid);
+    }
+});
+
+test('continuous snapshots and retry bounds match an exhaustive small-credit oracle', function (bool $gcra, int $period, int $rate): void {
+    $capacity = 3;
+    $policy = $gcra
+        ? new \Componenta\RateLimiter\Policy\GcraPolicy($capacity, $rate, $period)
+        : new \Componenta\RateLimiter\Policy\TokenBucketPolicy($capacity, $rate, $period);
+    $executor = new RecordingExecutor();
+    $backend = new RedisBackend($executor);
+    $key = BucketKey::from('api', 'continuous-wire');
+    $maximum = $capacity * $period;
+    $possibleSnapshots = [];
+    $possibleAccepted = [];
+    $possibleDenied = [];
+    $horizon = 0;
+
+    // Enumerate all representable credit states and simulate individual
+    // refill ticks. Do not reuse the production debt-interval arithmetic.
+    for ($credit = 0; $credit <= $maximum; ++$credit) {
+        $remaining = intdiv($credit, $period);
+        $delays = [];
+        for ($cost = 1; $cost <= $capacity; ++$cost) {
+            $ticks = 0;
+            $future = $credit;
+            while ($future < $cost * $period) {
+                $future = min($maximum, $future + $rate);
+                ++$ticks;
+            }
+            $delays[$cost] = $ticks;
+        }
+        $reset = $delays[$capacity];
+        $horizon = max($horizon, $reset);
+        $possibleSnapshots["$remaining:$reset"] = true;
+        for ($cost = 1; $cost <= $capacity; ++$cost) {
+            if ($credit + $cost * $period <= $maximum) {
+                $possibleAccepted["$cost:$remaining:$reset"] = true;
+            }
+            if ($delays[$cost] > 0) {
+                $possibleDenied["$cost:$remaining:$reset:{$delays[$cost]}"] = true;
+            }
+        }
+    }
+
+    for ($remaining = 0; $remaining <= $capacity; ++$remaining) {
+        for ($reset = 0; $reset <= $horizon + 1; ++$reset) {
+            $executor->reply = ['ok', (string) $remaining, (string) $reset];
+            $valid = isset($possibleSnapshots["$remaining:$reset"]);
+            if ($valid) {
+                $snapshot = $backend->inspect($key, $policy);
+                expect([$snapshot->remaining, $snapshot->resetAfterMilliseconds])->toBe([$remaining, $reset]);
+            } else {
+                expect(fn () => $backend->inspect($key, $policy))->toThrow(BackendFailureException::class);
+            }
+            for ($cost = 1; $cost <= $capacity; ++$cost) {
+                $executor->reply = ['ok', '1', '0', (string) $remaining, (string) $reset];
+                if (isset($possibleAccepted["$cost:$remaining:$reset"])) {
+                    expect($backend->consume($key, $policy, $cost)->accepted)->toBeTrue();
+                } else {
+                    expect(fn () => $backend->consume($key, $policy, $cost))->toThrow(IndeterminateOperationException::class);
+                }
+                for ($retry = 1; $retry <= $horizon + 1; ++$retry) {
+                    $executor->reply = ['ok', '0', (string) $retry, (string) $remaining, (string) $reset];
+                    if (isset($possibleDenied["$cost:$remaining:$reset:$retry"])) {
+                        $decision = $backend->consume($key, $policy, $cost);
+                        expect([$decision->accepted, $decision->retryAfterMilliseconds])->toBe([false, $retry]);
+                    } else {
+                        expect(fn () => $backend->consume($key, $policy, $cost))->toThrow(IndeterminateOperationException::class);
+                    }
+                }
+            }
+        }
+    }
+})->with([[false,5,2], [true,5,2], [false,2,7], [true,2,7]]);
+
+test('continuous wire debt products remain exact at the binary64 policy ceiling', function (): void {
+    $m = 4503599627370495;
+    $policy = new \Componenta\RateLimiter\Policy\TokenBucketPolicy($m, $m - 1, 1);
+    $executor = new RecordingExecutor();
+    $backend = new RedisBackend($executor);
+    $key = BucketKey::from('api', 'continuous-boundary');
+    // reset*rate can exceed the Lua integer bound; PHP int64 can
+    // represent it and intersect it with the original bounded debt.
+    $executor->reply = ['ok', '1', '0', '0', '2'];
+    expect($backend->consume($key, $policy, $m)->snapshot->remaining)->toBe(0);
+    $executor->reply = ['ok', '0', '1', '0', '2'];
+    expect($backend->consume($key, $policy, 1)->retryAfterMilliseconds)->toBe(1);
+    $executor->reply = ['ok', '0', '2', '0', '2'];
+    expect(fn () => $backend->consume($key, $policy, 1))->toThrow(IndeterminateOperationException::class);
+});
+
+test('mixed denied batches combine possible retry intervals instead of whole-reset deadlines', function (): void {
+    $executor = new RecordingExecutor();
+    $backend = new RedisAtomicBackend($executor);
+    $a = RateLimitCharge::from('api','a',new FixedWindowPolicy(3,1000),2);
+    $b = RateLimitCharge::from('api','b',new \Componenta\RateLimiter\Policy\TokenBucketPolicy(3,2,5),1);
+    $batch = new RateLimitBatch($a,$b);
+    // A fixed denial has retry 2. B reports zero whole remaining units
+    // and reset 8: the only feasible debt is 15, with retry 3 for cost 1.
+    foreach ([1,2,4,8] as $bad) {
+        $executor->reply = ['ok','0',(string)$bad,'1','2','0','8'];
+        expect(fn () => $backend->consumeMany($batch))->toThrow(IndeterminateOperationException::class);
+    }
+    $executor->reply = ['ok','0','3','1','2','0','8'];
+    expect($backend->consumeMany($batch)->retryAfterMilliseconds)->toBe(3);
+
+    // Non-denying members must never increase the aggregate retry bound.
+    $executor->reply = ['ok','0','2','1','2','2','3'];
+    expect($backend->consumeMany($batch)->retryAfterMilliseconds)->toBe(2);
+});

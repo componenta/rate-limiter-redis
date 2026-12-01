@@ -38,26 +38,35 @@ final class Engine
             $accepted = $response[1] === '1';
             $retry = self::integer($response[2]);
             $snapshots = [];
-            $maxDeniedReset = 0;
+            $maxRetry = 0;
             $minRetry = 0;
             foreach ($charges as $i => $charge) {
                 $snapshot = self::snapshot($charge, $response[3 + $i * 2], $response[4 + $i * 2]);
                 if ($accepted && $snapshot->remaining > $snapshot->limit - $charge->cost) {
                     throw new \UnexpectedValueException('Impossible accepted quota.');
                 }
-                if ($accepted && $charge->policy instanceof SlidingWindowLogPolicy
-                    && $snapshot->resetAfterMilliseconds !== $charge->policy->windowMilliseconds) {
-                    throw new \UnexpectedValueException('Impossible accepted log recovery delay.');
-                }
-                if (!$accepted && $snapshot->remaining < $charge->cost) {
-                    $maxDeniedReset = max($maxDeniedReset, $snapshot->resetAfterMilliseconds);
-                    if ($charge->policy instanceof FixedWindowPolicy) {
-                        $minRetry = max($minRetry, $snapshot->resetAfterMilliseconds);
+                $policy = $charge->policy;
+                if ($accepted) {
+                    if ($policy instanceof SlidingWindowLogPolicy
+                        && $snapshot->resetAfterMilliseconds !== $policy->windowMilliseconds) {
+                        throw new \UnexpectedValueException('Impossible accepted log recovery delay.');
                     }
+                    if ($policy instanceof SlidingWindowCounterPolicy
+                        && $snapshot->resetAfterMilliseconds <= $policy->windowMilliseconds) {
+                        throw new \UnexpectedValueException('An accepted counter must retain usage in the current window.');
+                    }
+                    if (($policy instanceof TokenBucketPolicy || $policy instanceof GcraPolicy)
+                        && $snapshot->resetAfterMilliseconds < self::ceilDiv($charge->cost * $policy->refillPeriodMilliseconds, $policy->refillTokens)) {
+                        throw new \UnexpectedValueException('Continuous recovery delay cannot cover the accepted debit.');
+                    }
+                } elseif ($snapshot->remaining < $charge->cost) {
+                    [$earliest, $latest] = self::retryBounds($charge, $snapshot);
+                    $minRetry = max($minRetry, $earliest);
+                    $maxRetry = max($maxRetry, $latest);
                 }
                 $snapshots[] = $snapshot;
             }
-            if (!$accepted && ($maxDeniedReset === 0 || $retry > $maxDeniedReset || $retry < $minRetry)) {
+            if (!$accepted && ($maxRetry === 0 || $retry > $maxRetry || $retry < $minRetry)) {
                 throw new \UnexpectedValueException('Impossible denied quota.');
             }
             return new CompositeRateLimitResult($accepted, $snapshots, $retry);
@@ -92,7 +101,7 @@ final class Engine
         if ($policy instanceof TokenBucketPolicy || $policy instanceof GcraPolicy) {
             $credits = $policy->capacity * $policy->refillPeriodMilliseconds;
             $rate = $policy->refillTokens;
-            return intdiv($credits, $rate) + (int) ($credits % $rate !== 0);
+            return self::ceilDiv($credits, $rate);
         }
         return $policy instanceof SlidingWindowCounterPolicy
             ? 2 * $policy->windowMilliseconds
@@ -105,7 +114,60 @@ final class Engine
         if ($snapshot->resetAfterMilliseconds > self::horizon($charge)) {
             throw new \UnexpectedValueException('Recovery delay exceeds policy horizon.');
         }
+        $policy = $charge->policy;
+        if ($policy instanceof TokenBucketPolicy || $policy instanceof GcraPolicy) {
+            self::continuousDebtBounds($policy, $snapshot);
+        }
         return $snapshot;
+    }
+
+    private static function ceilDiv(int $numerator, int $denominator): int
+    {
+        return intdiv($numerator, $denominator) + (int) ($numerator % $denominator !== 0);
+    }
+
+    /**
+     * Intersect the exact debt interval implied by whole remaining units with
+     * the interval implied by ceil(debt / refillTokens). The policy caps
+     * capacity*period at M=2^52-1. After horizon validation, reset*rate is
+     * at most M+rate-1, well inside the required 64-bit PHP integer range.
+     *
+     * @return array{int, int}
+     */
+    private static function continuousDebtBounds(TokenBucketPolicy|GcraPolicy $policy, RateLimitSnapshot $snapshot): array
+    {
+        $used = $policy->capacity - $snapshot->remaining;
+        if ($used === 0) {
+            return [0, 0];
+        }
+        $period = $policy->refillPeriodMilliseconds;
+        $rate = $policy->refillTokens;
+        $reset = $snapshot->resetAfterMilliseconds;
+        $minDebt = max(($used - 1) * $period + 1, ($reset - 1) * $rate + 1);
+        $maxDebt = min($used * $period, $reset * $rate);
+        if ($minDebt > $maxDebt) {
+            throw new \UnexpectedValueException('Remaining quota and recovery delay describe incompatible continuous debt.');
+        }
+        return [$minDebt, $maxDebt];
+    }
+
+    /** @return array{int, int} Inclusive possible retry bounds for a denying bucket. */
+    private static function retryBounds(RateLimitCharge $charge, RateLimitSnapshot $snapshot): array
+    {
+        $policy = $charge->policy;
+        if ($policy instanceof FixedWindowPolicy) {
+            return [$snapshot->resetAfterMilliseconds, $snapshot->resetAfterMilliseconds];
+        }
+        if ($policy instanceof TokenBucketPolicy || $policy instanceof GcraPolicy) {
+            [$minDebt, $maxDebt] = self::continuousDebtBounds($policy, $snapshot);
+            $threshold = ($policy->capacity - $charge->cost) * $policy->refillPeriodMilliseconds;
+            // remaining < cost guarantees minDebt > threshold.
+            return [
+                self::ceilDiv($minDebt - $threshold, $policy->refillTokens),
+                self::ceilDiv($maxDebt - $threshold, $policy->refillTokens),
+            ];
+        }
+        return [1, $snapshot->resetAfterMilliseconds];
     }
 
     private static function integer(mixed $value): int
