@@ -211,3 +211,50 @@ jobs:
       - run: composer config repositories.rate-limiter vcs https://github.com/componenta/rate-limiter.git
       - run: composer install --no-interaction --prefer-dist
       - run: composer test:mutation -- --parallel --processes=4 --min=90
+
+  persistence:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        redis: ['7.4', '8.4']
+    env:
+      REDIS_PERSISTENCE_ENDPOINT: '127.0.0.1:7300'
+      REDIS_TEST_ADMIN: '1'
+      REDIS_ATOMIC: ${{ matrix.redis == '8.4' && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          tools: composer:v2
+      - name: Start disposable AOF Redis
+        run: |
+          echo "REDIS_PERSISTENCE_FIXTURE=$RUNNER_TEMP/rl-persistence.json" >> "$GITHUB_ENV"
+          docker run -d --network host --name rl-persistence redis:${{ matrix.redis }} redis-server \
+            --port 7300 --appendonly yes --appendfsync always --save "" --maxmemory 128mb --maxmemory-policy noeviction
+          for attempt in $(seq 1 30); do
+            if docker exec rl-persistence redis-cli -p 7300 ping | grep -q PONG; then break; fi
+            sleep 1
+          done
+          docker exec rl-persistence redis-cli -p 7300 ping | grep -q PONG
+      - run: composer config repositories.rate-limiter vcs https://github.com/componenta/rate-limiter.git
+      - run: composer install --no-interaction --prefer-dist
+      - run: composer test -- --filter=PersistenceTest
+        env:
+          REDIS_PERSISTENCE_PHASE: seed
+      - name: Stop and restart the same persisted Redis
+        run: |
+          docker stop rl-persistence
+          sleep 11
+          docker start rl-persistence
+          for attempt in $(seq 1 30); do
+            if docker exec rl-persistence redis-cli -p 7300 ping | grep -q PONG; then break; fi
+            sleep 1
+          done
+          docker exec rl-persistence redis-cli -p 7300 ping | grep -q PONG
+      - run: composer test -- --filter=PersistenceTest
+        env:
+          REDIS_PERSISTENCE_PHASE: verify
+      - if: always()
+        run: docker rm -fv rl-persistence || true
