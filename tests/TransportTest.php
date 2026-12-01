@@ -326,6 +326,54 @@ test('malformed reply lengths, nested arrays and bulk terminators are rejected',
     });
 })->with(["*260\r\n","*1\r\n$257\r\n","*1\r\n*0\r\n","*1\r\n$2\r\nokxx","*1\r\n$01\r\nx\r\n","*1\r\n-ERR nested\r\n","?unknown\r\n"]);
 
+test('RESP parser preserves exact wire bounds and types across reused connections', function (): void {
+    $maximum = 4503599627370495;
+    $bulk = str_repeat('b', 256);
+    // A control line includes its RESP type byte in the 4094-byte bound.
+    $line = str_repeat('x', 4093);
+    fakeRedis(static function ($connection) use ($maximum, $bulk, $line): void {
+        readCommand($connection);
+        fwrite($connection, "*4\r\n:0\r\n:$maximum\r\n\$-1\r\n\$256\r\n$bulk\r\n");
+        readCommand($connection);
+        // Exercise the line limit even when CRLF is split across reads.
+        fwrite($connection, "*1\r\n+$line\r");
+        usleep(1000);
+        fwrite($connection, "\n");
+        readCommand($connection);
+        fwrite($connection, "*259\r\n" . str_repeat("\$0\r\n\r\n", 259));
+        readCommand($connection);
+        fwrite($connection, "*0\r\n");
+    }, static function (RedisSocketExecutor $executor) use ($maximum, $bulk, $line): void {
+        $script = 'return {}';
+        expect($executor->execute($script, ['key'], [], false))->toBe([0, $maximum, null, $bulk]);
+        expect($executor->execute($script, ['key'], [], false))->toBe([$line]);
+        expect($executor->execute($script, ['key'], [], false))->toBe(array_fill(0, 259, ''));
+        expect($executor->execute($script, ['key'], [], false))->toBe([]);
+    });
+});
+
+test('out-of-range or noncanonical RESP integers and control lines never certify mutation results', function (string $reply): void {
+    fakeRedis(static function ($connection) use ($reply): void {
+        readCommand($connection);
+        fwrite($connection, $reply);
+        stream_set_timeout($connection, 2);
+        if (fread($connection, 1) !== '' || !feof($connection)) {
+            throw new RuntimeException('Malformed reply did not close the connection without replay.');
+        }
+    }, static function (RedisSocketExecutor $executor): void {
+        expect(fn () => $executor->execute('return {}', ['key'], [], true))
+            ->toThrow(IndeterminateOperationException::class);
+    });
+})->with([
+    ["*1\r\n:4503599627370496\r\n"],
+    ["*1\r\n:9223372036854775807\r\n"],
+    ["*1\r\n:-1\r\n"],
+    ["*1\r\n:00\r\n"],
+    ["*1\r\n:+1\r\n"],
+    ["*1\r\n\$-2\r\n"],
+    ["*1\r\n+" . str_repeat('x', 4094) . "\r\n"],
+]);
+
 test('a refused connection cannot have committed a quota operation', function (): void {
     $listener=stream_socket_server('tcp://127.0.0.1:0',$errno,$error);
     if ($listener===false) { throw new RuntimeException('Cannot open test listener.'); }
