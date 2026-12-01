@@ -12,9 +12,11 @@ final readonly class RedisBackendOptions
         public int $maxBatchSize = 128,
         public int $maxBatchBytes = 1048576,
         public int $maxRecoveryHorizonMilliseconds = 86400000,
+        public int $maxBatchLogEntries = 4096,
     ) {
-        // Hard ceilings bound execution time/size even when misconfigured.
+        // Hard ceilings bound work and state size, not elapsed wall-clock time.
         if ($maxLogEntries < 1 || $maxLogEntries > 8192
+            || $maxBatchLogEntries < $maxLogEntries || $maxBatchLogEntries > 8192
             || $maxRecordBytes < 512 || $maxRecordBytes > 1048576
             || $maxBatchSize < 1 || $maxBatchSize > 128
             || $maxBatchBytes < $maxRecordBytes || $maxBatchBytes > 4194304
@@ -23,7 +25,7 @@ final readonly class RedisBackendOptions
         }
     }
 
-    /** @return array{maxLogEntries: int, maxRecordBytes: int, maxBatchSize: int, maxBatchBytes: int, maxRecoveryHorizonMilliseconds: int} */
+    /** @return array{maxLogEntries: int, maxRecordBytes: int, maxBatchSize: int, maxBatchBytes: int, maxRecoveryHorizonMilliseconds: int, maxBatchLogEntries: int} */
     public function __serialize(): array
     {
         return [
@@ -32,18 +34,20 @@ final readonly class RedisBackendOptions
             'maxBatchSize' => $this->maxBatchSize,
             'maxBatchBytes' => $this->maxBatchBytes,
             'maxRecoveryHorizonMilliseconds' => $this->maxRecoveryHorizonMilliseconds,
+            'maxBatchLogEntries' => $this->maxBatchLogEntries,
         ];
     }
 
     /** @param array<array-key, mixed> $data */
     public function __unserialize(array $data): void
     {
-        if (count($data) !== 5
+        if (count($data) !== 6
             || !is_int($data['maxLogEntries'] ?? null)
             || !is_int($data['maxRecordBytes'] ?? null)
             || !is_int($data['maxBatchSize'] ?? null)
             || !is_int($data['maxBatchBytes'] ?? null)
-            || !is_int($data['maxRecoveryHorizonMilliseconds'] ?? null)) {
+            || !is_int($data['maxRecoveryHorizonMilliseconds'] ?? null)
+            || !is_int($data['maxBatchLogEntries'] ?? null)) {
             throw new \InvalidArgumentException('Invalid serialized Redis backend options.');
         }
 
@@ -53,6 +57,7 @@ final readonly class RedisBackendOptions
             $data['maxBatchSize'],
             $data['maxBatchBytes'],
             $data['maxRecoveryHorizonMilliseconds'],
+            $data['maxBatchLogEntries'],
         );
     }
 }

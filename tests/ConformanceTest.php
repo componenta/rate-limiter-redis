@@ -475,3 +475,160 @@ test('authoritative time and deadline remain exact at the maximum supported inst
         $transport->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
     }
 });
+
+
+/** @return array{RedisAtomicBackend, TestClock, RedisSocketExecutor, RedisKeyspace} */
+function logBudgetFixture(int $perLog, int $aggregate): array
+{
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '' || getenv('REDIS_ATOMIC') !== '1') {
+        test()->markTestSkipped('Requires real Redis 8.4+.');
+    }
+    $clock = new TestClock();
+    $clock->ms = (int) (microtime(true) * 1000) + 600000;
+    $transport = new RedisSocketExecutor($endpoint);
+    $space = new RedisKeyspace('log-budget:' . bin2hex(random_bytes(12)), 'budget');
+    $backend = new RedisAtomicBackend(new ControlledRedisClock($transport, $clock), $space,
+        new RedisBackendOptions(maxLogEntries: $perLog, maxBatchLogEntries: $aggregate));
+    return [$backend, $clock, $transport, $space];
+}
+
+/** Compare actual persisted bytes and physical deadlines, not just effective quota. */
+function logBudgetState(RedisSocketExecutor $transport, RedisKeyspace $space, array $charges): array
+{
+    return $transport->execute(
+        'local r={} for _,key in ipairs(KEYS) do local raw=redis.call("GET",key); r[#r+1]=raw and redis.sha1hex(raw) or "absent"; r[#r+1]=string.format("%.0f",redis.call("PEXPIRETIME",key)); end return r',
+        array_map(static fn (RateLimitCharge $charge): string => $space->key($charge->key), $charges), [], false,
+    );
+}
+
+function cleanLogBudget(RedisSocketExecutor $transport, RedisKeyspace $space, array $charges): void
+{
+    $transport->execute('return {tostring(redis.call("DEL",unpack(KEYS)))}',
+        array_map(static fn (RateLimitCharge $charge): string => $space->key($charge->key), $charges), [], true);
+}
+
+test('aggregate journal output limit rejects fresh batches without creating any record', function (): void {
+    [$backend, $clock, $transport, $space] = logBudgetFixture(2, 2);
+    $log = new SlidingWindowLogPolicy(2, 1000);
+    $a = RateLimitCharge::from('log-budget', 'a', $log);
+    $b = RateLimitCharge::from('log-budget', 'b', $log);
+    $c = RateLimitCharge::from('log-budget', 'c', $log);
+    $fixed = RateLimitCharge::from('log-budget', 'fixed', new FixedWindowPolicy(3, 1000));
+    $all = [$a, $b, $c, $fixed];
+    try {
+        $before = logBudgetState($transport, $space, $all);
+        expect(fn () => $backend->consumeMany(new RateLimitBatch($a, $b, $c, $fixed)))
+            ->toThrow(\Componenta\RateLimiter\Exception\BackendCapacityException::class);
+        expect(logBudgetState($transport, $space, $all))->toBe($before);
+        // Fixed-window state does not consume any journal entry budget.
+        $result = $backend->consumeMany(new RateLimitBatch($a, $b, $fixed));
+        expect($result->accepted)->toBeTrue();
+        expect(array_map(static fn ($s) => $s->remaining, $result->snapshots))->toBe([1, 1, 2]);
+        expect($backend->inspect($c->key, $c->policy)->remaining)->toBe(2);
+    } finally {
+        cleanLogBudget($transport, $space, $all);
+    }
+});
+
+test('aggregate output budget distinguishes new timestamps from same-millisecond coalescing', function (): void {
+    [$backend, $clock, $transport, $space] = logBudgetFixture(3, 3);
+    $policy = new SlidingWindowLogPolicy(3, 1000);
+    $a = RateLimitCharge::from('log-budget', 'a', $policy);
+    $b = RateLimitCharge::from('log-budget', 'b', $policy);
+    $charges = [$a, $b];
+    try {
+        expect($backend->consume($a->key, $policy, 1)->accepted)->toBeTrue();
+        ++$clock->ms;
+        expect($backend->consume($a->key, $policy, 1)->accepted)->toBeTrue();
+        expect($backend->consume($b->key, $policy, 1)->accepted)->toBeTrue();
+        // Exactly three persisted entries. A new accepted timestamp would
+        // exceed the output limit; the read limit alone would allow it.
+        $before = logBudgetState($transport, $space, $charges);
+        ++$clock->ms;
+        expect(fn () => $backend->consumeMany(new RateLimitBatch($a, $b)))
+            ->toThrow(\Componenta\RateLimiter\Exception\BackendCapacityException::class);
+        expect(logBudgetState($transport, $space, $charges))->toBe($before);
+        // No accepted observation at the failed tick; the original instant
+        // is still valid for both stored records.
+        --$clock->ms;
+        $result = $backend->consumeMany(new RateLimitBatch($a, $b));
+        expect($result->accepted)->toBeTrue();
+        expect(array_map(static fn ($s) => $s->remaining, $result->snapshots))->toBe([0, 1]);
+        // A quota denial never prepares new records even if the eligible
+        // second member alone would need another timestamp.
+        ++$clock->ms;
+        $before = logBudgetState($transport, $space, $charges);
+        expect($backend->consumeMany(new RateLimitBatch($a, $b))->accepted)->toBeFalse();
+        expect(logBudgetState($transport, $space, $charges))->toBe($before);
+    } finally {
+        cleanLogBudget($transport, $space, $charges);
+    }
+});
+
+test('aggregate input counts all retained journal entries even after expiry or an earlier denial', function (): void {
+    [$backend, $clock, $transport, $space] = logBudgetFixture(3, 3);
+    $policy = new SlidingWindowLogPolicy(3, 100);
+    $a = RateLimitCharge::from('log-budget', 'a', $policy);
+    $b = RateLimitCharge::from('log-budget', 'b', $policy);
+    $charges = [$a, $b];
+    try {
+        foreach ($charges as $charge) {
+            expect($backend->consume($charge->key, $policy, 1)->accepted)->toBeTrue();
+        }
+        ++$clock->ms;
+        foreach ($charges as $charge) {
+            expect($backend->consume($charge->key, $policy, 2)->accepted)->toBeTrue();
+        }
+        $before = logBudgetState($transport, $space, $charges);
+        // First bucket already denies, but processing the second bucket
+        // would exceed the physical read work budget. Report capacity.
+        expect(fn () => $backend->consumeMany(new RateLimitBatch($a, $b)))
+            ->toThrow(\Componenta\RateLimiter\Exception\BackendCapacityException::class);
+        expect(logBudgetState($transport, $space, $charges))->toBe($before);
+        $clock->ms += 99;
+        expect($backend->inspect($a->key, $policy)->remaining)->toBe(1);
+        // One expired entry per bucket, but still physically encoded.
+        expect(fn () => $backend->consumeMany(new RateLimitBatch($a, $b)))
+            ->toThrow(\Componenta\RateLimiter\Exception\BackendCapacityException::class);
+        expect(logBudgetState($transport, $space, $charges))->toBe($before);
+        ++$clock->ms;
+        expect($backend->inspect($a->key, $policy)->remaining)->toBe(3);
+        expect($backend->inspect($b->key, $policy)->remaining)->toBe(3);
+        // The controllable clock is in the future, so Redis itself has
+        // not yet removed these logically expired records.
+        expect(logBudgetState($transport, $space, $charges))->toBe($before);
+        expect(fn () => $backend->consumeMany(new RateLimitBatch($a, $b)))
+            ->toThrow(\Componenta\RateLimiter\Exception\BackendCapacityException::class);
+        expect(logBudgetState($transport, $space, $charges))->toBe($before);
+        // An individually evaluated bucket can naturally replace its own
+        // expired state; then the aggregate budget admits both records.
+        expect($backend->consume($a->key, $policy, 1)->accepted)->toBeTrue();
+        expect($backend->consumeMany(new RateLimitBatch($a, $b))->accepted)->toBeTrue();
+        expect($backend->inspect($a->key, $policy)->remaining)->toBe(1);
+        expect($backend->inspect($b->key, $policy)->remaining)->toBe(2);
+    } finally {
+        cleanLogBudget($transport, $space, $charges);
+    }
+});
+
+test('pruning a prefix reduces planned output but not consumed read budget', function (): void {
+    [$backend, $clock, $transport, $space] = logBudgetFixture(4, 4);
+    $policy = new SlidingWindowLogPolicy(4, 100);
+    $a = RateLimitCharge::from('log-budget', 'a', $policy);
+    $b = RateLimitCharge::from('log-budget', 'b', $policy);
+    $charges = [$a, $b];
+    try {
+        expect($backend->consumeMany(new RateLimitBatch($a, $b))->accepted)->toBeTrue();
+        ++$clock->ms;
+        expect($backend->consumeMany(new RateLimitBatch($a, $b))->accepted)->toBeTrue();
+        $clock->ms += 99;
+        // Read 4 entries, discard one from each, append one to each:
+        // planned writes remain at exactly 4 rather than 6.
+        $accepted = $backend->consumeMany(new RateLimitBatch($a, $b));
+        expect($accepted->accepted)->toBeTrue();
+        expect(array_map(static fn ($s) => $s->remaining, $accepted->snapshots))->toBe([2, 2]);
+    } finally {
+        cleanLogBudget($transport, $space, $charges);
+    }
+});

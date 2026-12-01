@@ -48,10 +48,11 @@ local function samePolicy(a,b)
     return a.a == b.a and a.f == b.f and a.c == b.c and a.p == b.p and a.q == b.q
 end
 local op = ARGV[1]
-local maxLog, maxRecord, maxBatch, maxHorizon = number(ARGV[2]), number(ARGV[3]), number(ARGV[4]), number(ARGV[5])
+local maxLog, maxRecord, maxBatch, maxHorizon, maxBatchLog = number(ARGV[2]), number(ARGV[3]), number(ARGV[4]), number(ARGV[5]), number(ARGV[6])
 if not positive(maxLog) or maxLog > 8192 or not positive(maxRecord) or maxRecord < 512 or maxRecord > 1048576
     or not positive(maxBatch) or maxBatch < maxRecord or maxBatch > 4194304 or not positive(maxHorizon)
-    or #KEYS < 1 or #KEYS > 128 or #ARGV ~= 5 + 6 * #KEYS
+    or not positive(maxBatchLog) or maxBatchLog < maxLog or maxBatchLog > 8192
+    or #KEYS < 1 or #KEYS > 128 or #ARGV ~= 6 + 6 * #KEYS
     or (op ~= "consume" and op ~= "inspect" and op ~= "reset")
     or (op ~= "consume" and #KEYS ~= 1) then return err("unsupported") end
 
@@ -72,15 +73,19 @@ local function bounded(p)
     return p.h <= maxHorizon and (p.a ~= "log" or math.min(p.c,p.p) <= maxLog)
 end
 
--- Canonical pipe-delimited string. Empty fields, extra fields, invalid numbers,
--- inconsistent deadlines and impossible state are rejected before logical expiry.
-local function decode(raw)
+-- Parse the fixed-size header before the payload. Enforce the remaining
+-- aggregate entry budget while iterating, not after decoding a whole journal.
+-- A malformed unexamined suffix cannot be certified when the work budget
+-- is exhausted; return capacity instead of risking unbounded validation.
+local function decode(raw, logBudget)
+    local fields = string.gmatch(raw .. "|", "([^|]*)|")
     local v = {}
-    for field in string.gmatch(raw .. "|", "([^|]*)|") do
-        if field == "" or #field > 64 or #v >= 8 + 2 * maxLog + 3 then return nil, "state" end
-        v[#v+1] = field
+    for i=1,8 do
+        local field = fields()
+        if not field or field == "" or #field > 64 then return nil, "state" end
+        v[i]=field
     end
-    if #v < 9 or v[1] ~= "1" then return nil, "state" end
+    if v[1] ~= "1" then return nil, "state" end
     local p = policy(v[2], v[3], number(v[4]), number(v[5]), number(v[6]))
     local last, expiry = number(v[7]), number(v[8])
     if not p or last == nil or not expiry or last > M-p.h or expiry <= last or expiry > last+p.h then
@@ -89,42 +94,48 @@ local function decode(raw)
     if not bounded(p) then return nil, "unsupported" end
     local s = {p=p,last=last,expiry=expiry}
     local c, w = p.c, p.p
-    if p.a == "fixed" then
-        if #v ~= 10 then return nil, "state" end
-        local start, used = number(v[9]), number(v[10])
-        if start == nil or start > last or not positive(used) or used > c or start+w ~= expiry then
-            return nil, "state"
-        end
-        s.start,s.used=start,used
-    elseif p.a == "log" then
-        if (#v-8)%2 ~= 0 or #v < 10 or (#v-8)/2 > maxLog then return nil, "state" end
+    if p.a == "log" then
         local entries, sum, prev = {}, 0, -1
-        for i=9,#v,2 do
-            local t,k = number(v[i]), number(v[i+1])
+        for timestamp in fields do
+            local count=#entries/2
+            if count>=maxLog then return nil, "state" end
+            if count>=logBudget then return nil, "capacity" end
+            local cost=fields()
+            local t,k = number(timestamp), number(cost)
             if t == nil or t <= prev or t > last or last-t >= w or not positive(k) or k > c-sum then
                 return nil, "state"
             end
             entries[#entries+1]=t
             entries[#entries+1]=k
+            v[#v+1]=timestamp
+            v[#v+1]=cost
             sum,prev=sum+k,t
         end
         if prev ~= last or expiry ~= last+w then return nil, "state" end
         s.entries=entries
         s.fields=v -- canonical decimal strings; reuse them when persisting the suffix
-    elseif p.a == "counter" then
-        if #v ~= 10 then return nil, "state" end
-        local prev,cur=number(v[9]),number(v[10])
-        local b=w-(last-floorDiv(last,w)*w)
-        if prev == nil or not positive(cur) or prev > c or cur > c
-            or prev*b > (c-cur)*w or expiry ~= last+b+w then return nil, "state" end
-        s.prev,s.cur=prev,cur
     else
-        if #v ~= 9 then return nil, "state" end
-        local debt=number(v[9])
-        if not positive(debt) or debt > c*p.q or expiry ~= last+ceilDiv(debt,w) then return nil, "state" end
-        -- Both continuous algorithms use equivalent debt internally, but
-        -- policy identities remain distinct.
-        s.debt=debt
+        local a=number(fields())
+        if p.a == "fixed" then
+            local start,used=a,number(fields())
+            if start == nil or start > last or not positive(used) or used > c or start+w ~= expiry then
+                return nil, "state"
+            end
+            s.start,s.used=start,used
+        elseif p.a == "counter" then
+            local prev,cur=a,number(fields())
+            local b=w-(last-floorDiv(last,w)*w)
+            if prev == nil or not positive(cur) or prev > c or cur > c
+                or prev*b > (c-cur)*w or expiry ~= last+b+w then return nil, "state" end
+            s.prev,s.cur=prev,cur
+        else
+            local debt=a
+            if not positive(debt) or debt > c*p.q or expiry ~= last+ceilDiv(debt,w) then return nil, "state" end
+            -- Both continuous algorithms use equivalent debt internally, but
+            -- policy identities remain distinct.
+            s.debt=debt
+        end
+        if fields()~=nil then return nil, "state" end
     end
     return s
 end
@@ -137,25 +148,28 @@ local function encode(p, payload, expiry)
     return table.concat(fields,"|")
 end
 
-local function read(key, budget)
+-- Return the number of physically decoded entries even when the record is
+-- logically expired: CPU work has already been spent reading that journal.
+local function read(key, budget, logBudget)
     local n=redis.pcall("STRLEN",key)
     if type(n)=="table" and n.err then
-        return nil, 0, string.sub(n.err,1,9)=="WRONGTYPE" and "state" or "backend"
+        return nil,0,0,string.sub(n.err,1,9)=="WRONGTYPE" and "state" or "backend"
     end
-    if n > maxRecord then return nil,0,"state" end
-    if n > budget then return nil,0,"capacity" end
+    if n > maxRecord then return nil,0,0,"state" end
+    if n > budget then return nil,0,0,"capacity" end
     local raw=redis.pcall("GET",key)
-    if type(raw)=="table" and raw.err then return nil,0,"backend" end
-    if raw == false then return nil,0,nil end
-    if type(raw)~="string" or #raw~=n then return nil,0,"state" end
-    local s,e=decode(raw)
-    if not s then return nil,0,e end
+    if type(raw)=="table" and raw.err then return nil,0,0,"backend" end
+    if raw == false then return nil,0,0,nil end
+    if type(raw)~="string" or #raw~=n then return nil,0,0,"state" end
+    local s,e=decode(raw,logBudget)
+    if not s then return nil,0,0,e end
+    local count=s.entries and #s.entries/2 or 0
     local ttl=redis.pcall("PEXPIRETIME",key)
-    if type(ttl)=="table" and ttl.err then return nil,0,"backend" end
-    if type(ttl)~="number" or ttl<s.expiry or ttl>M then return nil,0,"state" end
-    if now < s.last then return nil,0,"clock" end
-    if now >= s.expiry then return nil,n,nil end
-    return s,n,nil
+    if type(ttl)=="table" and ttl.err then return nil,0,0,"backend" end
+    if type(ttl)~="number" or ttl<s.expiry or ttl>M then return nil,0,0,"state" end
+    if now < s.last then return nil,0,0,"clock" end
+    if now >= s.expiry then return nil,n,count,nil end
+    return s,n,count,nil
 end
 
 -- Return unchanged snapshot, retry delay and a planned post-acceptance
@@ -183,7 +197,9 @@ local function plan(p,s,k)
             -- Do not copy a journal for inspect or a speculative batch member.
             -- Materialize the accepted payload only after every member accepts.
             after,afterReset,retry=rem-k,w,0
-            payload={entries=entries,fields=s and s.fields or {},first=first,cost=k}
+            local merged=#entries>=first and entries[#entries-1]==now
+            local count=(#entries-first+1)/2+(merged and 0 or 1)
+            payload={entries=entries,fields=s and s.fields or {},first=first,cost=k,count=count,merged=merged}
         else
             local needed=k-rem
             for i=first,#entries,2 do
@@ -236,7 +252,7 @@ local requests, seen = {}, {}
 for i,key in ipairs(KEYS) do
     if seen[key] then return err("unsupported") end
     seen[key]=true
-    local j=6+(i-1)*6
+    local j=7+(i-1)*6
     local p=policy(ARGV[j],ARGV[j+1],number(ARGV[j+2]),number(ARGV[j+3]),number(ARGV[j+4]))
     local k=number(ARGV[j+5])
     if not p or not positive(k) or k>p.c or not bounded(p) then return err("unsupported") end
@@ -249,7 +265,7 @@ local function acceptedLogPayload(plan)
     local entries,first,k,fields=log.entries,log.first,log.cost,log.fields
     local result={}
     local last=#entries-1
-    local merged=last>=first and entries[last]==now
+    local merged=log.merged
     for i=first,last,2 do
         result[#result+1]=fields[i+8]
         result[#result+1]=(merged and i==last) and dec(entries[i+1]+k) or fields[i+9]
@@ -261,12 +277,13 @@ local function acceptedLogPayload(plan)
     return result
 end
 
-local plans,totalRead,maxRetry = {},0,0
+local plans,totalRead,totalLogRead,maxRetry = {},0,0,0
 for i,key in ipairs(KEYS) do
     local p,k=requests[i].p,requests[i].k
-    local s,n,e=read(key,maxBatch-totalRead)
+    local s,n,count,e=read(key,maxBatch-totalRead,maxBatchLog-totalLogRead)
     if e then return err(e) end
     totalRead=totalRead+n
+    totalLogRead=totalLogRead+count
     if s and not samePolicy(s.p,p) then
         if s.p.f==p.f then return err("state") end
         return err("mismatch")
@@ -284,13 +301,24 @@ for i,key in ipairs(KEYS) do
 end
 
 local accepted=maxRetry==0
+-- Count planned output entries before materializing any accepted journals.
+-- A normal quota denial has no output state and needs no write budget.
+if accepted then
+    local totalLogWrite=0
+    for _,p in ipairs(plans) do
+        if p.p.a=="log" then
+            local count=p.payload.count
+            if count>maxLog or count>maxBatchLog-totalLogWrite then return err("capacity") end
+            totalLogWrite=totalLogWrite+count
+        end
+    end
+end
 local response={"ok",accepted and "1" or "0",dec(maxRetry)}
 local writes,totalWrite,latest = {},0,0
 for i,p in ipairs(plans) do
     if accepted then
         local expiry=now+p.afterReset
         local payload=p.p.a=="log" and acceptedLogPayload(p) or p.payload
-        if p.p.a=="log" and #payload/2>maxLog then return err("capacity") end
         local encoded=encode(p.p,payload,expiry)
         if #encoded>maxRecord or #encoded>maxBatch-totalWrite then return err("capacity") end
         totalWrite=totalWrite+#encoded

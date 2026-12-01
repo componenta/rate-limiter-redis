@@ -129,7 +129,8 @@ final class Engine
         $keys = [];
         $arguments = [$operation, (string) $this->options->maxLogEntries,
             (string) $this->options->maxRecordBytes, (string) $this->options->maxBatchBytes,
-            (string) $this->options->maxRecoveryHorizonMilliseconds];
+            (string) $this->options->maxRecoveryHorizonMilliseconds,
+            (string) $this->options->maxBatchLogEntries];
         foreach ($charges as $charge) {
             $policy = $charge->policy;
             $algorithm = match (true) {

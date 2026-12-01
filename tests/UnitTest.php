@@ -37,7 +37,8 @@ test('protocol preserves the core policy identity and distinguishes inspection',
     $key = BucketKey::from('api', 'user');
     $result = $backend->consume($key, $policy, 1);
     expect($result->accepted)->toBeTrue()->and($result->snapshot->remaining)->toBe(2)
-        ->and($executor->calls[0][1][6])->toBe($policy->fingerprint)
+        ->and($executor->calls[0][1][5])->toBe('4096')
+        ->and($executor->calls[0][1][7])->toBe($policy->fingerprint)
         ->and($executor->calls[0][2])->toBeTrue();
     $executor->reply = ['ok', '2', '1000'];
     expect($backend->inspect($key, $policy)->remaining)->toBe(2)
@@ -315,4 +316,26 @@ test('an indeterminate custom executor failure is only indeterminate for a mutat
     } catch (BackendFailureException $e) {
         expect($e->getPrevious())->toBe($failure);
     }
+});
+
+
+test('aggregate log work budget is bounded and round-trips as an explicit option', function (): void {
+    $options = new RedisBackendOptions(maxLogEntries: 8192, maxBatchLogEntries: 8192);
+    expect(unserialize(serialize($options)))->toEqual($options);
+    foreach ([
+        ['maxBatchLogEntries' => 0, 'maxLogEntries' => 1],
+        ['maxBatchLogEntries' => 8193],
+        ['maxBatchLogEntries' => 1023],
+        ['maxLogEntries' => 8192], // default aggregate limit is deliberately lower
+    ] as $invalid) {
+        expect(fn () => new RedisBackendOptions(...$invalid))->toThrow(InvalidArgumentException::class);
+    }
+    $fields = $options->__serialize();
+    foreach ([0, 8191, 8193, '8192', null] as $invalid) {
+        expect(fn () => unserialize(redisConfigWire(RedisBackendOptions::class, array_replace($fields, ['maxBatchLogEntries' => $invalid]))))
+            ->toThrow(InvalidArgumentException::class);
+    }
+    unset($fields['maxBatchLogEntries']);
+    expect(fn () => unserialize(redisConfigWire(RedisBackendOptions::class, $fields)))
+        ->toThrow(InvalidArgumentException::class);
 });
