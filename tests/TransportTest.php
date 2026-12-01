@@ -648,3 +648,81 @@ test('failed password-only authentication cannot submit any mutation', function 
             ->toThrow(BackendFailureException::class);
     }, options: ['password' => $password]);
 });
+
+
+test('malformed error lines cannot certify rejection or cause automatic replay', function (string $reply, bool $mutating): void {
+    fakeRedis(static function ($connection, $listener) use ($reply): void {
+        readCommand($connection);
+        fwrite($connection, $reply);
+        $read = [$connection, $listener];
+        $write = $except = null;
+        if (stream_select($read, $write, $except, 2) !== 1 || $read[0] !== $connection
+            || fread($connection, 1) !== '' || !feof($connection)) {
+            throw new RuntimeException('Malformed reply did not close the connection without another command.');
+        }
+    }, static function (RedisSocketExecutor $executor) use ($mutating): void {
+        expect(fn () => $executor->execute('return {"ok"}', ['key'], [], $mutating))
+            ->toThrow($mutating ? IndeterminateOperationException::class : BackendFailureException::class);
+    });
+})->with([
+    ["-NOSCRIPT invalid\nerror\r\n", true],
+    ["-NOSCRIPT invalid\rerror\r\n", true],
+    ["-READONLY invalid\nerror\r\n", true],
+    ["-OOM invalid\rerror\r\n", true],
+    ["-NOPERM invalid\nerror\r\n", true],
+    ["-NOSCRIPT invalid\rerror\r\n", false],
+    ["*1\r\n+invalid\nvalue\r\n", true],
+    ["*1\r\n+invalid\rvalue\r\n", false],
+]);
+
+test('RESP bulk strings remain binary safe when control lines reject embedded CR and LF', function (): void {
+    $payload = "a\r\nb\nc\rd\0\xff";
+    fakeRedis(static function ($connection) use ($payload): void {
+        readCommand($connection);
+        fwrite($connection, "*1\r\n$" . strlen($payload) . "\r\n" . $payload . "\r\n");
+        readCommand($connection);
+        fwrite($connection, "*1\r\n+ok\r\n");
+    }, static function (RedisSocketExecutor $executor) use ($payload): void {
+        expect($executor->execute('return {}', ['key'], [], false))->toBe([$payload]);
+        expect($executor->execute('return {}', ['key'], [], false))->toBe(['ok']);
+    });
+});
+
+test('a malformed NOSCRIPT acknowledgement after an actual Redis debit is not replayed', function (): void {
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '') {
+        test()->markTestSkipped('Requires real Redis.');
+    }
+    $space = new \Componenta\RateLimiter\Redis\RedisKeyspace('malformed-ack:' . bin2hex(random_bytes(12)));
+    $backend = new \Componenta\RateLimiter\Redis\RedisBackend(new RedisSocketExecutor($endpoint), $space);
+    $key = \Componenta\RateLimiter\BucketKey::from('api', 'malformed-ack');
+    $policy = new \Componenta\RateLimiter\Policy\FixedWindowPolicy(3, 60000);
+    // Warm the exact Lua script so the forwarded EVALSHA executes it.
+    expect($backend->inspect($key, $policy)->remaining)->toBe(3);
+    try {
+        fakeRedis(static function ($connection, $listener) use ($endpoint): void {
+            $command = readCommand($connection);
+            $primary = new \Componenta\RateLimiter\Redis\Internal\RespConnection('tcp://' . $endpoint, 1.0, 1.0);
+            if ($primary->request($command) !== ['ok', '1', '0', '2', '60000']) {
+                throw new RuntimeException('Expected an actual committed Redis debit.');
+            }
+            // This is a deliberately invalid protocol frame, not a valid
+            // server NOSCRIPT response or a simulation of a malicious
+            // authoritative server. A malformed acknowledgement proves
+            // nothing about whether the original command ran.
+            fwrite($connection, "-NOSCRIPT invalid\nacknowledgement\r\n");
+            $read = [$connection, $listener];
+            $write = $except = null;
+            if (stream_select($read, $write, $except, 2) !== 1 || $read[0] !== $connection
+                || fread($connection, 1) !== '' || !feof($connection)) {
+                throw new RuntimeException('Client attempted a replay after a committed debit.');
+            }
+        }, static function (RedisSocketExecutor $executor) use ($space, $key, $policy): void {
+            $proxied = new \Componenta\RateLimiter\Redis\RedisBackend($executor, $space);
+            expect(fn () => $proxied->consume($key, $policy, 1))->toThrow(IndeterminateOperationException::class);
+        });
+        expect($backend->inspect($key, $policy)->remaining)->toBe(2);
+    } finally {
+        $backend->reset($key, $policy);
+    }
+});

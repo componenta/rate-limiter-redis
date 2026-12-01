@@ -83,6 +83,12 @@ final class RespConnection
                     throw new \RuntimeException('Oversized Redis reply line.');
                 }
                 $line = substr($this->buffer, 0, $end);
+                // A control line may contain neither CR nor LF before its
+                // terminator. In particular, never interpret a malformed
+                // error as a known pre-execution rejection such as NOSCRIPT.
+                if (strcspn($line, "\r\n") !== strlen($line)) {
+                    throw new \RuntimeException('Malformed Redis reply line.');
+                }
                 $this->buffer = substr($this->buffer, $end + 2);
                 return $line;
             }
