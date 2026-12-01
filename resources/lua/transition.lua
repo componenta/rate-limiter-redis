@@ -322,6 +322,9 @@ for i,key in ipairs(KEYS) do
         if not s then return {"ok"} end
         local result=redis.pcall("DEL",key)
         if type(result)=="table" and result.err then return err("backend") end
+        -- A single-key DEL can only acknowledge zero or one removal.
+        -- Zero still satisfies the reset postcondition: the key is absent.
+        if result~=0 and result~=1 then return err("indeterminate") end
         return {"ok"}
     end
     local next=plan(p,s,k)
