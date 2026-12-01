@@ -117,6 +117,10 @@ final class Engine
         $policy = $charge->policy;
         if ($policy instanceof TokenBucketPolicy || $policy instanceof GcraPolicy) {
             self::continuousDebtBounds($policy, $snapshot);
+        } elseif ($policy instanceof SlidingWindowCounterPolicy
+            && $snapshot->resetAfterMilliseconds > 0
+            && $snapshot->resetAfterMilliseconds <= $policy->windowMilliseconds) {
+            self::previousCounterBounds($policy, $snapshot);
         }
         return $snapshot;
     }
@@ -151,12 +155,49 @@ final class Engine
         return [$minDebt, $maxDebt];
     }
 
+    /**
+     * With only previous-window usage, reset is the number of milliseconds
+     * left in the current window. Each previous unit contributes reset
+     * scaled credits to the estimate. Intersect the interval implied by
+     * whole remaining quota with the range of possible integer counters.
+     *
+     * @return array{int, int}
+     */
+    private static function previousCounterBounds(SlidingWindowCounterPolicy $policy, RateLimitSnapshot $snapshot): array
+    {
+        $used = $policy->capacity - $snapshot->remaining;
+        $window = $policy->windowMilliseconds;
+        $boundary = $snapshot->resetAfterMilliseconds;
+        // The policy bounds capacity*window to the exact Lua integer range.
+        $minimum = self::ceilDiv(($used - 1) * $window + 1, $boundary);
+        $maximum = min($policy->capacity, intdiv($used * $window, $boundary));
+        if ($minimum > $maximum) {
+            throw new \UnexpectedValueException('Remaining quota and recovery delay describe incompatible previous-window usage.');
+        }
+        return [$minimum, $maximum];
+    }
+
     /** @return array{int, int} Inclusive possible retry bounds for a denying bucket. */
     private static function retryBounds(RateLimitCharge $charge, RateLimitSnapshot $snapshot): array
     {
         $policy = $charge->policy;
-        if ($policy instanceof FixedWindowPolicy) {
+        // A charge equal to the full capacity cannot become eligible
+        // earlier than full recovery, for any supported policy.
+        if ($policy instanceof FixedWindowPolicy || $charge->cost === $policy->capacity) {
             return [$snapshot->resetAfterMilliseconds, $snapshot->resetAfterMilliseconds];
+        }
+        if ($policy instanceof SlidingWindowCounterPolicy
+            && $snapshot->resetAfterMilliseconds <= $policy->windowMilliseconds) {
+            [$minimum, $maximum] = self::previousCounterBounds($policy, $snapshot);
+            $threshold = ($policy->capacity - $charge->cost) * $policy->windowMilliseconds;
+            $boundary = $snapshot->resetAfterMilliseconds;
+            // Eligibility requires prev*(boundary-delay) <= threshold.
+            // Delay is monotone in prev, so endpoints bound every possible
+            // retry even when the discrete set has gaps.
+            return [
+                $boundary - intdiv($threshold, $minimum),
+                $boundary - intdiv($threshold, $maximum),
+            ];
         }
         if ($policy instanceof TokenBucketPolicy || $policy instanceof GcraPolicy) {
             [$minDebt, $maxDebt] = self::continuousDebtBounds($policy, $snapshot);

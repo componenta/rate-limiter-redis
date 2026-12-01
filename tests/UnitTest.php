@@ -571,3 +571,126 @@ test('maximum DNS presentation length includes an optional root dot without weak
         expect(fn () => new RedisSocketExecutor($name . ':6379'))->toThrow(InvalidArgumentException::class);
     }
 });
+
+
+test('full capacity denial always waits for complete recovery in both sliding-window algorithms', function (): void {
+    $executor = new RecordingExecutor();
+    $backend = new RedisBackend($executor);
+    $key = BucketKey::from('api','full-cost');
+    foreach ([
+        [new SlidingWindowLogPolicy(4,100),100],
+        [new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(4,100),100],
+        [new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(4,100),180],
+    ] as [$policy,$reset]) {
+        foreach ([1,$reset-1] as $tooEarly) {
+            $executor->reply=['ok','0',(string)$tooEarly,'0',(string)$reset];
+            expect(fn()=> $backend->consume($key,$policy,4))->toThrow(IndeterminateOperationException::class);
+        }
+        $executor->reply=['ok','0',(string)$reset,'0',(string)$reset];
+        expect($backend->consume($key,$policy,4)->retryAfterMilliseconds)->toBe($reset);
+    }
+});
+
+test('previous-window-only counter snapshots and retry bounds agree with an independent finite-state simulation', function (int $capacity,int $window): void {
+    $executor = new RecordingExecutor();
+    $backend = new RedisBackend($executor);
+    $key = BucketKey::from('api','counter-wire-oracle');
+    $policy = new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy($capacity,$window);
+    $snapshots = [];
+    $delays = [];
+
+    // Simulate each potential previous-window count at every remaining
+    // tick. Determine eligible whole-unit costs by counting available
+    // scaled credits one candidate at a time, rather than solving the
+    // production interval or retry equations.
+    for ($previous=1;$previous<=$capacity;++$previous) {
+        for ($boundary=1;$boundary<=$window;++$boundary) {
+            $remaining=0;
+            $firstEligible=[];
+            for ($delay=0;$delay<=$boundary;++$delay) {
+                $usage=$previous*($boundary-$delay);
+                for ($candidate=0;$candidate<=$capacity;++$candidate) {
+                    if ($usage+$candidate*$window<=$capacity*$window) {
+                        if ($delay===0) {
+                            $remaining=$candidate;
+                        }
+                        $firstEligible[$candidate]??=$delay;
+                    }
+                }
+            }
+            $snapshots["$remaining:$boundary"]=true;
+            for ($cost=$remaining+1;$cost<=$capacity;++$cost) {
+                $delays["$remaining:$boundary:$cost"][]=$firstEligible[$cost];
+            }
+        }
+    }
+
+    for ($remaining=0;$remaining<$capacity;++$remaining) {
+        for ($boundary=1;$boundary<=$window;++$boundary) {
+            $executor->reply=['ok',(string)$remaining,(string)$boundary];
+            if (!isset($snapshots["$remaining:$boundary"])) {
+                expect(fn()=> $backend->inspect($key,$policy))->toThrow(BackendFailureException::class);
+                $executor->reply=['ok','0','1',(string)$remaining,(string)$boundary];
+                expect(fn()=> $backend->consume($key,$policy,$capacity))->toThrow(IndeterminateOperationException::class);
+                continue;
+            }
+            $snapshot=$backend->inspect($key,$policy);
+            expect([$snapshot->remaining,$snapshot->resetAfterMilliseconds])->toBe([$remaining,$boundary]);
+
+            for ($cost=$remaining+1;$cost<=$capacity;++$cost) {
+                $possible=$delays["$remaining:$boundary:$cost"];
+                $minimum=min($possible);
+                $maximum=max($possible);
+                for ($retry=1;$retry<=$boundary;++$retry) {
+                    $executor->reply=['ok','0',(string)$retry,(string)$remaining,(string)$boundary];
+                    if ($retry>=$minimum && $retry<=$maximum) {
+                        expect($backend->consume($key,$policy,$cost)->retryAfterMilliseconds)->toBe($retry);
+                    } else {
+                        expect(fn()=> $backend->consume($key,$policy,$cost))->toThrow(IndeterminateOperationException::class);
+                    }
+                }
+            }
+        }
+    }
+})->with([[2,1],[5,7],[8,3],[3,11]]);
+
+test('previous-window counter arithmetic is exact for large valid scaled capacities', function (): void {
+    $executor = new RecordingExecutor();
+    $backend = new RedisBackend($executor,options:new RedisBackendOptions(maxRecoveryHorizonMilliseconds:4503599627370495));
+    $key = BucketKey::from('api','counter-wire-maximum');
+    $window=2000000000000000;
+    $boundary=intdiv($window,2)+1;
+    $policy=new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(2,$window);
+
+    $executor->reply=['ok','0','1'];
+    expect(fn()=> $backend->inspect($key,$policy))->toThrow(BackendFailureException::class);
+
+    // Previous count two contributes W+2 scaled units. One whole unit
+    // becomes eligible after exactly one millisecond, not two.
+    $executor->reply=['ok','0','1','0',(string)$boundary];
+    expect($backend->consume($key,$policy,1)->retryAfterMilliseconds)->toBe(1);
+    $executor->reply=['ok','0','2','0',(string)$boundary];
+    expect(fn()=> $backend->consume($key,$policy,1))->toThrow(IndeterminateOperationException::class);
+
+    $executor->reply=['ok','0',(string)$boundary,'0',(string)$boundary];
+    expect($backend->consume($key,$policy,2)->retryAfterMilliseconds)->toBe($boundary);
+});
+
+test('mixed denied batches honor full-capacity and previous-window retry bounds in original order', function (): void {
+    $executor=new RecordingExecutor();
+    $backend=new RedisAtomicBackend($executor);
+    $log=RateLimitCharge::from('api','log',new SlidingWindowLogPolicy(4,100),4);
+    $counter=RateLimitCharge::from('api','counter',new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(4,100),3);
+    // Previous-only counter with b=80 and remaining=1 admits p=3:
+    // 240 scaled units are used, so 140 must decay before cost 3 fits.
+    // Retry ceil(140/3)=47. The log requires its complete reset of 60.
+    $batch=new RateLimitBatch($counter,$log);
+    foreach ([46,47,59,61,80] as $retry) {
+        $executor->reply=['ok','0',(string)$retry,'1','80','1','60'];
+        expect(fn()=> $backend->consumeMany($batch))->toThrow(IndeterminateOperationException::class);
+    }
+    $executor->reply=['ok','0','60','1','80','1','60'];
+    expect($backend->consumeMany($batch)->retryAfterMilliseconds)->toBe(60);
+    $executor->reply=['ok','0','60','1','60','1','80'];
+    expect($backend->consumeMany(new RateLimitBatch($log,$counter))->retryAfterMilliseconds)->toBe(60);
+});
