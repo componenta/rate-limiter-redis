@@ -317,3 +317,138 @@ test('continuous persisted debts must represent an accepted integer debit and co
         $executor->execute('return {tostring(redis.call("DEL",KEYS[1]))}',[$redisKey],[],true);
     }
 })->with([false,true]);
+
+
+test('continuous stored debt validation agrees with a reachable post-debit state graph', function (bool $gcra): void {
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '') {
+        test()->markTestSkipped('Requires real Redis.');
+    }
+    require_once __DIR__ . '/Support/ControlledRedisClock.php';
+    $clock = new \Componenta\RateLimiter\Tests\TestClock();
+    $clock->ms = (int) (microtime(true) * 1000) + 600000;
+    $executor = new RedisSocketExecutor($endpoint);
+    $space = new RedisKeyspace('reachable-debt:' . bin2hex(random_bytes(12)));
+    $backend = new RedisBackend(new ControlledRedisClock($executor, $clock), $space);
+    $key = BucketKey::from('invariants', 'reachable-debt');
+    $redisKey = $space->key($key);
+    $state = static fn (): array => $executor->execute(
+        'return {redis.call("GET",KEYS[1]),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}', [$redisKey], [], false,
+    );
+    $set = static function (string $raw, string $ttl) use ($executor, $redisKey): void {
+        expect($executor->execute(
+            'redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}', [$redisKey], [$raw, $ttl], true,
+        ))->toBe(['ok']);
+    };
+
+    try {
+        foreach ([
+            [2, 3, 5], [2, 5, 7], [3, 7, 17], [4, 6, 20], [3, 5, 10],
+            [2, 6, 3], [2, 5, 10], [2, 5, 11], [1, 7, 3], [3, 5, 1],
+        ] as [$capacity, $period, $rate]) {
+            $policy = $gcra
+                ? new \Componenta\RateLimiter\Policy\GcraPolicy($capacity, $rate, $period)
+                : new \Componenta\RateLimiter\Policy\TokenBucketPolicy($capacity, $rate, $period);
+            $maximum = $capacity * $period;
+
+            // Start from zero debt. Traverse all reachable states using
+            // single-tick refills and affordable positive integer debits.
+            // Only the latter may create a persisted record. Do not reuse
+            // the decoder's gcd, residue or interval equations.
+            $queue = [0];
+            $seen = [0 => true];
+            $postDebit = [];
+            for ($i = 0; $i < count($queue); ++$i) {
+                $debt = $queue[$i];
+                $next = [max(0, $debt - $rate)];
+                for ($cost = 1; $debt + $cost * $period <= $maximum; ++$cost) {
+                    $after = $debt + $cost * $period;
+                    $postDebit[$after] = true;
+                    $next[] = $after;
+                }
+                foreach ($next as $candidate) {
+                    if (!isset($seen[$candidate])) {
+                        $seen[$candidate] = true;
+                        $queue[] = $candidate;
+                    }
+                }
+            }
+
+            expect($backend->consume($key, $policy, $capacity)->accepted)->toBeTrue();
+            [$original, $ttl] = $state();
+            $fields = explode('|', $original);
+            // Retain the actual policy identity, last timestamp, canonical
+            // encoding and sufficient physical expiry for every candidate.
+            for ($debt = $period; $debt <= $maximum; ++$debt) {
+                $remaining = intdiv($maximum - $debt, $period);
+                $reset = intdiv($debt, $rate) + (int) ($debt % $rate !== 0);
+                $raw = implode('|', array_replace($fields, [7 => (string) ($clock->ms + $reset), 8 => (string) $debt]));
+                $set($raw, $ttl);
+                if (isset($postDebit[$debt])) {
+                    $snapshot = $backend->inspect($key, $policy);
+                    expect([$snapshot->remaining, $snapshot->resetAfterMilliseconds])->toBe([$remaining, $reset]);
+                } else {
+                    expect(fn () => $backend->inspect($key, $policy))->toThrow(InvalidStoredStateException::class);
+                    expect(fn () => $backend->consume($key, $policy, 1))->toThrow(InvalidStoredStateException::class);
+                    expect(fn () => $backend->reset($key, $policy))->toThrow(InvalidStoredStateException::class);
+                }
+                expect($state())->toBe([$raw, $ttl]);
+            }
+            $set($original, $ttl);
+            $backend->reset($key, $policy);
+        }
+    } finally {
+        $executor->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
+    }
+})->with([false, true]);
+
+test('high-rate continuous debt residues remain exact near the scaled integer ceiling', function (bool $gcra): void {
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '') {
+        test()->markTestSkipped('Requires real Redis.');
+    }
+    require_once __DIR__ . '/Support/ControlledRedisClock.php';
+    $clock = new \Componenta\RateLimiter\Tests\TestClock();
+    $clock->ms = (int) (microtime(true) * 1000) + 600000;
+    $executor = new RedisSocketExecutor($endpoint);
+    $space = new RedisKeyspace('large-debt-residue:' . bin2hex(random_bytes(12)));
+    $backend = new RedisBackend(new ControlledRedisClock($executor, $clock), $space);
+    $key = BucketKey::from('invariants', 'large-debt-residue');
+    $redisKey = $space->key($key);
+    $period = 2000000000000000;
+    $rate = 3000000000000001;
+    $policy = $gcra
+        ? new \Componenta\RateLimiter\Policy\GcraPolicy(2, $rate, $period)
+        : new \Componenta\RateLimiter\Policy\TokenBucketPolicy(2, $rate, $period);
+    $state = static fn (): array => $executor->execute(
+        'return {redis.call("GET",KEYS[1]),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}', [$redisKey], [], false,
+    );
+
+    try {
+        expect($backend->consume($key, $policy, 2)->accepted)->toBeTrue();
+        ++$clock->ms;
+        expect($backend->consume($key, $policy, 1)->accepted)->toBeTrue();
+        [$raw, $ttl] = $state();
+        $fields = explode('|', $raw);
+        $debt = 2999999999999999;
+        expect($fields[8])->toBe((string) $debt);
+        expect($backend->inspect($key, $policy)->remaining)->toBe(0);
+        // Both neighbouring debts have the same valid deadline and
+        // fingerprint, but neither residue can occur after an integer debit.
+        foreach ([$debt - 1, $debt + 1] as $corruptDebt) {
+            $invalid = implode('|', array_replace($fields, [8 => (string) $corruptDebt]));
+            $executor->execute('redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',
+                [$redisKey], [$invalid, $ttl], true);
+            expect(fn () => $backend->inspect($key, $policy))->toThrow(InvalidStoredStateException::class);
+            expect(fn () => $backend->consume($key, $policy, 1))->toThrow(InvalidStoredStateException::class);
+            expect(fn () => $backend->reset($key, $policy))->toThrow(InvalidStoredStateException::class);
+            expect($state())->toBe([$invalid, $ttl]);
+        }
+        $executor->execute('redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',
+            [$redisKey], [$raw, $ttl], true);
+        ++$clock->ms;
+        expect($backend->inspect($key, $policy)->remaining)->toBe(2);
+    } finally {
+        $executor->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
+    }
+})->with([false, true]);

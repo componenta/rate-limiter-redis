@@ -157,9 +157,27 @@ local function decode(raw, logBudget)
             -- debit. Refills subtract integer multiples of the rate, and
             -- saturation at zero preserves the common divisor invariant.
             if not debt or debt < p.q or debt > c*p.q or expiry ~= last+ceilDiv(debt,w) then return nil, "state" end
-            -- Most freshly filled or integral debts need no Euclidean loop.
-            if remainder(debt,p.q)~=0 then
-                if w>=c*p.q or remainder(debt,gcd(w,p.q))~=0 then return nil, "state" end
+            -- Integral debts can be produced by a fresh integer debit.
+            -- Nonintegral debts require a positive residual after a refill.
+            local residue=remainder(debt,p.q)
+            if residue~=0 then
+                local capacity=c*p.q
+                if w>=capacity then return nil, "state" end
+                local residual=capacity-w
+                if residual<p.q then
+                    -- High-rate regime: one tick leaves less than a full
+                    -- debit; two ticks clear any debt (a nonintegral debt
+                    -- implies c>=2). The first positive residual is
+                    -- capacity-rate, from a full debt. Subsequent refills
+                    -- either clear the debt or subtract period-residual
+                    -- from its residue, after charging c-1 whole units.
+                    -- Same-tick debits preserve the residue. Thus every
+                    -- positive residue belongs to this descending sequence.
+                    local step=p.q-residual
+                    if residue>residual or remainder(residual-residue,step)~=0 then return nil, "state" end
+                elseif remainder(debt,gcd(w,p.q))~=0 then
+                    return nil, "state"
+                end
             end
             -- Both continuous algorithms use equivalent debt internally, but
             -- policy identities remain distinct.
