@@ -138,3 +138,83 @@ test('near binary64 range boundaries preserve decimal values and quota arithmeti
         $redis->reset($key, $policy);
     }
 });
+
+
+test('retained state rejects clock regression without changing accepted quota', function (): void {
+    [$backend,$clock]=controlledFixture();
+    $key=BucketKey::from('clock','regression');
+    $policy=new FixedWindowPolicy(5,1000);
+    expect($backend->consume($key,$policy,2)->accepted)->toBeTrue();
+    --$clock->ms;
+    expect(fn()=> $backend->inspect($key,$policy))->toThrow(\Componenta\RateLimiter\Exception\ClockRegressionException::class);
+    expect(fn()=> $backend->consume($key,$policy,1))->toThrow(\Componenta\RateLimiter\Exception\ClockRegressionException::class);
+    expect(fn()=> $backend->reset($key,$policy))->toThrow(\Componenta\RateLimiter\Exception\ClockRegressionException::class);
+    ++$clock->ms;
+    expect($backend->inspect($key,$policy)->remaining)->toBe(3);
+    $backend->reset($key,$policy);
+});
+
+test('sliding log coalesces weighted costs and prunes the exact half-open boundary', function (): void {
+    [$backend,$clock]=controlledFixture();
+    $key=BucketKey::from('log','weighted-boundary');
+    $policy=new SlidingWindowLogPolicy(10,100);
+    expect($backend->consume($key,$policy,2)->accepted)->toBeTrue();
+    expect($backend->consume($key,$policy,3)->accepted)->toBeTrue();
+    $clock->ms+=20;
+    expect($backend->consume($key,$policy,4)->accepted)->toBeTrue();
+    $result=$backend->consume($key,$policy,7);
+    expect($result->accepted)->toBeFalse()->and($result->snapshot->remaining)->toBe(1)->and($result->retryAfterMilliseconds)->toBe(100);
+    $clock->ms+=80;
+    expect($backend->inspect($key,$policy)->remaining)->toBe(6);
+    $result=$backend->consume($key,$policy,6);
+    expect($result->accepted)->toBeTrue()->and($result->snapshot->remaining)->toBe(0);
+    $clock->ms+=20;
+    expect($backend->inspect($key,$policy)->remaining)->toBe(4);
+    $backend->reset($key,$policy);
+});
+
+test('planned records and aggregate batch byte budgets never cause partial debits', function (): void {
+    if (getenv('REDIS_ATOMIC')!=='1') {
+        test()->markTestSkipped('Requires Redis 8.4+.');
+    }
+    $endpoint=getenv('REDIS_ENDPOINT');
+    if ($endpoint===false || $endpoint==='') {
+        test()->markTestSkipped('Requires real Redis.');
+    }
+    $clock=new TestClock();
+    $clock->ms=(int)(microtime(true)*1000)+600000;
+    $executor=new ControlledRedisClock(new RedisSocketExecutor($endpoint),$clock);
+    $space=new RedisKeyspace('budget:' . bin2hex(random_bytes(8)),'budget');
+    $backend=new RedisAtomicBackend($executor,$space,new RedisBackendOptions(maxLogEntries:64,maxRecordBytes:512,maxBatchBytes:4096));
+    $fixed=RateLimitCharge::from('budget','fixed',new FixedWindowPolicy(100,10000));
+    $log=RateLimitCharge::from('budget','log',new SlidingWindowLogPolicy(64,10000));
+    try {
+        $refused=false;
+        for($i=0;$i<64;++$i) {
+            ++$clock->ms;
+            $beforeFixed=$backend->inspect($fixed->key,$fixed->policy)->remaining;
+            $beforeLog=$backend->inspect($log->key,$log->policy)->remaining;
+            try {
+                expect($backend->consumeMany(new RateLimitBatch($fixed,$log))->accepted)->toBeTrue();
+            } catch (\Componenta\RateLimiter\Exception\BackendCapacityException) {
+                expect($backend->inspect($fixed->key,$fixed->policy)->remaining)->toBe($beforeFixed);
+                expect($backend->inspect($log->key,$log->policy)->remaining)->toBe($beforeLog);
+                $refused=true;
+                break;
+            }
+        }
+        expect($refused)->toBeTrue();
+    } finally {
+        $backend->reset($fixed->key,$fixed->policy);
+        $backend->reset($log->key,$log->policy);
+    }
+    $backend=new RedisAtomicBackend($executor,$space,new RedisBackendOptions(maxRecordBytes:512,maxBatchBytes:512));
+    $charges=[];
+    for($i=0;$i<6;++$i) {
+        $charges[]=RateLimitCharge::from('budget',(string)$i,new FixedWindowPolicy(2,10000));
+    }
+    expect(fn()=> $backend->consumeMany(new RateLimitBatch(...$charges)))->toThrow(\Componenta\RateLimiter\Exception\BackendCapacityException::class);
+    foreach($charges as $charge) {
+        expect($backend->inspect($charge->key,$charge->policy)->remaining)->toBe(2);
+    }
+});

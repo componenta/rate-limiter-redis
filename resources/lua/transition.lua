@@ -7,7 +7,10 @@ local function number(s)
     if type(s) ~= "string" or #s > 16 or not string.match(s, "^%d+$")
         or (#s > 1 and string.sub(s, 1, 1) == "0") then return nil end
     local n = tonumber(s)
-    if not n or n < 0 or n > M or dec(n) ~= s then return nil end
+    -- The grammar above admits only canonical unsigned decimal integers.
+    -- Every value through M is represented exactly by binary64. A decimal
+    -- formatting round trip for every journal field is therefore redundant.
+    if not n or n < 0 or n > M then return nil end
     return n
 end
 local function floorDiv(a, b)
@@ -101,11 +104,13 @@ local function decode(raw)
             if t == nil or t <= prev or t > last or last-t >= w or not positive(k) or k > c-sum then
                 return nil, "state"
             end
-            entries[#entries+1]={t,k}
+            entries[#entries+1]=t
+            entries[#entries+1]=k
             sum,prev=sum+k,t
         end
         if prev ~= last or expiry ~= last+w then return nil, "state" end
         s.entries=entries
+        s.fields=v -- canonical decimal strings; reuse them when persisting the suffix
     elseif p.a == "counter" then
         if #v ~= 10 then return nil, "state" end
         local prev,cur=number(v[9]),number(v[10])
@@ -126,7 +131,9 @@ end
 
 local function encode(p, payload, expiry)
     local fields={"1",p.a,p.f,dec(p.c),dec(p.p),dec(p.q),dec(now),dec(expiry)}
-    for _,v in ipairs(payload) do fields[#fields+1]=dec(v) end
+    for _,v in ipairs(payload) do
+        fields[#fields+1]=type(v)=="string" and v or dec(v)
+    end
     return table.concat(fields,"|")
 end
 
@@ -168,21 +175,20 @@ local function plan(p,s,k)
     elseif p.a=="log" then
         local entries=s and s.entries or {}
         local first,sum=1,0
-        while first<=#entries and now-entries[first][1]>=w do first=first+1 end
-        for i=first,#entries do sum=sum+entries[i][2] end
+        while first<=#entries and now-entries[first]>=w do first=first+2 end
+        for i=first,#entries,2 do sum=sum+entries[i+1] end
         rem=c-sum
-        reset=first>#entries and 0 or entries[#entries][1]+w-now
+        reset=first>#entries and 0 or entries[#entries-1]+w-now
         if k<=rem then
             -- Do not copy a journal for inspect or a speculative batch member.
             -- Materialize the accepted payload only after every member accepts.
             after,afterReset,retry=rem-k,w,0
-            payload={entries=entries,first=first,cost=k}
+            payload={entries=entries,fields=s and s.fields or {},first=first,cost=k}
         else
             local needed=k-rem
-            for i=first,#entries do
-                local e=entries[i]
-                if needed<=e[2] then retry=e[1]+w-now; break end
-                needed=needed-e[2]
+            for i=first,#entries,2 do
+                if needed<=entries[i+1] then retry=entries[i]+w-now; break end
+                needed=needed-entries[i+1]
             end
         end
     elseif p.a=="counter" then
@@ -240,17 +246,17 @@ end
 
 local function acceptedLogPayload(plan)
     local log=plan.payload
-    local entries,first,k=log.entries,log.first,log.cost
+    local entries,first,k,fields=log.entries,log.first,log.cost,log.fields
     local result={}
-    local last=#entries
-    local merged=last>=first and entries[last][1]==now
-    for i=first,last do
-        result[#result+1]=entries[i][1]
-        result[#result+1]=entries[i][2]+((merged and i==last) and k or 0)
+    local last=#entries-1
+    local merged=last>=first and entries[last]==now
+    for i=first,last,2 do
+        result[#result+1]=fields[i+8]
+        result[#result+1]=(merged and i==last) and dec(entries[i+1]+k) or fields[i+9]
     end
     if not merged then
-        result[#result+1]=now
-        result[#result+1]=k
+        result[#result+1]=dec(now)
+        result[#result+1]=dec(k)
     end
     return result
 end

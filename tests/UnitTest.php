@@ -81,3 +81,116 @@ test('cross-slot cluster requests fail before connecting', function (): void {
     $executor = new RedisSocketExecutor(cluster: true);
     expect(fn () => $executor->execute('return {}',['{a}:x','{b}:y'],[],true))->toThrow(UnsupportedPolicyException::class);
 });
+
+
+test('backend resource configuration rejects each unsafe bound independently', function (array $options): void {
+    expect(fn()=>new RedisBackendOptions(...$options))->toThrow(InvalidArgumentException::class);
+})->with([
+    [['maxLogEntries'=>0]], [['maxLogEntries'=>8193]],
+    [['maxRecordBytes'=>511]], [['maxRecordBytes'=>1048577]],
+    [['maxBatchSize'=>0]], [['maxBatchSize'=>129]],
+    [['maxBatchBytes'=>65535]], [['maxBatchBytes'=>4194305]],
+    [['maxRecoveryHorizonMilliseconds'=>0]], [['maxRecoveryHorizonMilliseconds'=>4503599627370496]],
+]);
+
+test('batch and recovery horizon limits are enforced before invoking executor', function (): void {
+    $executor=new RecordingExecutor();
+    $backend=new RedisAtomicBackend($executor,options:new RedisBackendOptions(maxBatchSize:1,maxRecoveryHorizonMilliseconds:100));
+    $a=RateLimitCharge::from('api','a',new FixedWindowPolicy(2,100));
+    $b=RateLimitCharge::from('api','b',new FixedWindowPolicy(2,100));
+    expect(fn()=> $backend->consumeMany(new RateLimitBatch($a,$b)))->toThrow(UnsupportedPolicyException::class);
+    expect(fn()=> $backend->inspect($a->key,new FixedWindowPolicy(2,101)))->toThrow(UnsupportedPolicyException::class);
+    expect($executor->calls)->toBe([]);
+});
+
+test('each defined server protocol error maps to the core exception', function (string $code,string $class): void {
+    $executor=new RecordingExecutor();
+    $executor->reply=['error',$code];
+    $backend=new RedisBackend($executor);
+    $key=BucketKey::from('api','x');
+    $policy=new FixedWindowPolicy(3,1000);
+    expect(fn()=> $backend->consume($key,$policy,1))->toThrow($class);
+    if ($code!=='indeterminate') {
+        expect(fn()=> $backend->inspect($key,$policy))->toThrow($class);
+    } else {
+        expect(fn()=> $backend->inspect($key,$policy))->toThrow(BackendFailureException::class);
+    }
+})->with([
+    ['mismatch',PolicyMismatchException::class],
+    ['clock',\Componenta\RateLimiter\Exception\ClockRegressionException::class],
+    ['state',\Componenta\RateLimiter\Exception\InvalidStoredStateException::class],
+    ['unsupported',UnsupportedPolicyException::class],
+    ['capacity',\Componenta\RateLimiter\Exception\BackendCapacityException::class],
+    ['backend',BackendFailureException::class],
+    ['indeterminate',IndeterminateOperationException::class],
+]);
+
+test('invalid wire replies cannot be mistaken for valid quota decisions', function (array $reply): void {
+    $executor=new RecordingExecutor();
+    $executor->reply=$reply;
+    $backend=new RedisBackend($executor);
+    $key=BucketKey::from('api','x');
+    $policy=new FixedWindowPolicy(3,1000);
+    expect(fn()=> $backend->consume($key,$policy,1))->toThrow(IndeterminateOperationException::class);
+})->with([
+    [['status'=>'ok']],
+    [['ok','2','0','2','1000']],
+    [['ok','1','0','03','1000']],
+    [['ok','1','0','2','4503599627370496']],
+    [['ok','1','0',2,'1000']],
+    [['ok','1','1','2','1000']],
+    [['ok','0','1000','2','1000']],
+    [['ok','0','1001','0','1000']],
+    [['ok','0','0','0','1000']],
+    [['ok','1','0','3','0']],
+]);
+
+test('executor exceptions preserve a declared failure but classify unexpected failures conservatively', function (): void {
+    $executor=new class implements RedisScriptExecutorInterface {
+        public function execute(string $script,array $keys,array $arguments,bool $mutating):array {
+            throw new RuntimeException('Unexpected transport failure.');
+        }
+    };
+    $backend=new RedisBackend($executor);
+    $key=BucketKey::from('api','x');
+    $policy=new FixedWindowPolicy(3,1000);
+    expect(fn()=> $backend->consume($key,$policy,1))->toThrow(IndeterminateOperationException::class);
+    expect(fn()=> $backend->reset($key,$policy))->toThrow(IndeterminateOperationException::class);
+    expect(fn()=> $backend->inspect($key,$policy))->toThrow(BackendFailureException::class);
+    $recording=new RecordingExecutor();
+    $backend=new RedisBackend($recording);
+    $recording->reply=['ok','extra'];
+    expect(fn()=> $backend->reset($key,$policy))->toThrow(IndeterminateOperationException::class);
+});
+
+test('live backends and executors cannot be serialized or restored and debug output redacts credentials', function (): void {
+    $executor=new RedisSocketExecutor(username:'test-user',password:'unique-sensitive-test-value');
+    foreach ([new RedisBackend($executor),new RedisAtomicBackend($executor),$executor] as $object) {
+        expect(fn()=>serialize($object))->toThrow(LogicException::class);
+        expect(fn()=> $object->__unserialize([]))->toThrow(LogicException::class);
+    }
+    $debug=$executor->__debugInfo();
+    expect($debug['credentialsConfigured'])->toBeTrue();
+    expect(json_encode($debug))->not->toContain('unique-sensitive-test-value')->not->toContain('test-user');
+});
+
+test('invalid transport configuration is rejected before connecting', function (array $options): void {
+    expect(fn()=>new RedisSocketExecutor(...$options))->toThrow(InvalidArgumentException::class);
+})->with([
+    [['seed'=>'tcp://localhost:6379']],
+    [['seed'=>'localhost:65536']],
+    [['clusterNodes'=>['localhost:6380']]],
+    [['cluster'=>true,'clusterNodes'=>[123]]],
+    [['username'=>'user']],
+    [['password'=>'']],
+    [['connectTimeout'=>0.0]],
+    [['commandTimeout'=>INF]],
+    [['maxRedirects'=>17]],
+]);
+
+test('invalid transport arguments do not open a connection', function (): void {
+    $executor=new RedisSocketExecutor('127.0.0.1:1');
+    foreach ([[[],[]],[[1],[]],[['x'],[1]],[[2=>'x'],[]],[array_fill(0,129,'x'),[]]] as [$keys,$args]) {
+        expect(fn()=> $executor->execute('return {}',$keys,$args,true))->toThrow(InvalidArgumentException::class);
+    }
+});

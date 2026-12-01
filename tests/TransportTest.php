@@ -238,3 +238,33 @@ test('oversized RESP line is rejected without trusting the mutation reply', func
         expect(fn()=> $executor->execute('return {}',['key'],[],true))->toThrow(IndeterminateOperationException::class);
     });
 });
+
+
+test('server rejecting an unknown script after EVAL is not automatically replayed', function (): void {
+    fakeRedis(static function ($connection): void {
+        readCommand($connection);
+        fwrite($connection,"-NOSCRIPT No matching script. Please use EVAL.\r\n");
+        readCommand($connection);
+        fwrite($connection,"-ERR Unexpected execution error\r\n");
+    }, static function (RedisSocketExecutor $executor): void {
+        expect(fn()=> $executor->execute('return {}',['key'],[],true))->toThrow(IndeterminateOperationException::class);
+    });
+});
+
+test('malformed reply lengths, nested arrays and bulk terminators are rejected', function (string $reply): void {
+    fakeRedis(static function ($connection) use ($reply): void {
+        readCommand($connection);
+        fwrite($connection,$reply);
+    }, static function (RedisSocketExecutor $executor): void {
+        expect(fn()=> $executor->execute('return {}',['key'],[],true))->toThrow(IndeterminateOperationException::class);
+    });
+})->with(["*260\r\n","*1\r\n$257\r\n","*1\r\n*0\r\n","*1\r\n$2\r\nokxx","*1\r\n$01\r\nx\r\n","*1\r\n-ERR nested\r\n","?unknown\r\n"]);
+
+test('a refused connection cannot have committed a quota operation', function (): void {
+    $listener=stream_socket_server('tcp://127.0.0.1:0',$errno,$error);
+    if ($listener===false) { throw new RuntimeException('Cannot open test listener.'); }
+    $endpoint=stream_socket_get_name($listener,false);
+    fclose($listener);
+    $executor=new RedisSocketExecutor($endpoint,connectTimeout:0.1);
+    expect(fn()=> $executor->execute('return {}',['key'],[],true))->toThrow(BackendFailureException::class);
+});
