@@ -112,3 +112,66 @@ test('each denied pre-commit Redis command reports a known failure and preserves
         $admin->request(['ACL', 'DELUSER', $user]);
     }
 });
+
+
+test('a live Redis executor recovers from script cache flush and a server-closed authenticated connection', function (): void {
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '' || getenv('REDIS_TEST_ADMIN') !== '1') {
+        test()->markTestSkipped('Requires a disposable Redis and admin opt-in.');
+    }
+
+    $admin = new RespConnection('tcp://' . $endpoint, 1.0, 2.0);
+    $user = 'rl-recovery-' . bin2hex(random_bytes(8));
+    $password = bin2hex(random_bytes(16));
+    $space = new RedisKeyspace($user);
+    $key = BucketKey::from('recovery', 'a');
+    $redisKey = $space->key($key);
+    $policy = new FixedWindowPolicy(4, 60000);
+
+    try {
+        expect($admin->request(['ACL', 'SETUSER', $user, 'on', '>' . $password, '~' . $user . ':*',
+            '+eval', '+evalsha', '+time', '+strlen', '+get', '+pexpiretime', '+set', '+del']))->toBe('OK');
+        $executor = new RedisSocketExecutor($endpoint, username: $user, password: $password);
+        $backend = new RedisBackend($executor, $space);
+        expect($backend->consume($key, $policy, 1)->snapshot->remaining)->toBe(3);
+        $ttl = $admin->request(['PEXPIRETIME', $redisKey]);
+
+        // Force a real NOSCRIPT on the live connection, not just a
+        // synthetic RESP error. The EVAL fallback must debit exactly once.
+        expect($admin->request(['SCRIPT', 'FLUSH', 'SYNC']))->toBe('OK');
+        expect($backend->consume($key, $policy, 1)->snapshot->remaining)->toBe(2);
+        expect($admin->request(['PEXPIRETIME', $redisKey]))->toBe($ttl);
+        $before = $admin->request(['GET', $redisKey]);
+
+        // Only this test's named ACL connection is closed, not arbitrary
+        // clients. A failed operation must not reconnect/replay by itself.
+        expect($admin->request(['CLIENT', 'KILL', 'USER', $user]))->toBe(1);
+        $unexpected = [];
+        set_error_handler(static function (int $severity, string $message) use (&$unexpected): bool {
+            if (!in_array($severity, [E_WARNING, E_NOTICE], true)
+                || (!str_starts_with($message, 'fwrite():') && !str_starts_with($message, 'fread():'))) {
+                $unexpected[] = $message;
+            }
+            return true;
+        });
+        try {
+            expect(fn () => $backend->consume($key, $policy, 1))
+                ->toThrow(\Componenta\RateLimiter\Exception\IndeterminateOperationException::class);
+        } finally {
+            restore_error_handler();
+        }
+        expect($unexpected)->toBe([]);
+        expect($admin->request(['GET', $redisKey]))->toBe($before);
+        expect($admin->request(['PEXPIRETIME', $redisKey]))->toBe($ttl);
+
+        // Independent later operation establishes a fresh authenticated
+        // connection and continues from the existing quota.
+        expect($backend->inspect($key, $policy)->remaining)->toBe(2);
+        expect($backend->consume($key, $policy, 1)->snapshot->remaining)->toBe(1);
+        expect($admin->request(['PEXPIRETIME', $redisKey]))->toBe($ttl);
+        $executor->close();
+    } finally {
+        $admin->request(['DEL', $redisKey]);
+        $admin->request(['ACL', 'DELUSER', $user]);
+    }
+});

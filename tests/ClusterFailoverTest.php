@@ -36,12 +36,19 @@ test('automatic cluster failover recovers a warm executor without replaying quot
     $primaryNode = null;
     $primary = null;
     $records = null;
-    $capture = static fn (RespConnection $connection): array => [
-        $connection->request(['GET', $keys[0]]),
-        $connection->request(['PEXPIRETIME', $keys[0]]),
-        $connection->request(['GET', $keys[1]]),
-        $connection->request(['PEXPIRETIME', $keys[1]]),
-    ];
+    $recovered = false;
+    $capture = static function (RespConnection $connection) use ($keys): array {
+        $state = [];
+        foreach ($keys as $key) {
+            $raw = $connection->request(['GET', $key]);
+            // During initial replica synchronization an absent key has a
+            // negative PEXPIRETIME. The narrow rate-limiter RESP protocol
+            // intentionally accepts only nonnegative integer results.
+            $state[] = $raw;
+            $state[] = is_string($raw) ? $connection->request(['PEXPIRETIME', $key]) : null;
+        }
+        return $state;
+    };
     try {
         foreach ($nodes as $node) {
             $candidate = new RespConnection('tcp://' . $node, 1.0, 2.0);
@@ -98,7 +105,6 @@ test('automatic cluster failover recovers a warm executor without replaying quot
         // Read-only probes are separate caller operations, not automatic
         // replay inside the transport. Wait for the elected owner to serve
         // the slot with the same warm executor.
-        $recovered = false;
         $deadline = hrtime(true) + 30_000_000_000;
         do {
             try {
@@ -126,10 +132,9 @@ test('automatic cluster failover recovers a warm executor without replaying quot
     } finally {
         // The entire cluster is disposable. If election failed, avoid
         // obscuring the original assertion with a cleanup connection error.
-        try {
+        if ($recovered) {
             $backend->reset($a->key, $a->policy);
             $backend->reset($b->key, $b->policy);
-        } catch (BackendFailureException) {
         }
         $executor->close();
     }

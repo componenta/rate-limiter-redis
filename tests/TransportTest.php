@@ -37,7 +37,7 @@ function readCommand($connection): array
 }
 
 /** Start a scripted fake Redis peer to exercise the exact production socket path. */
-function fakeRedis(callable $server, callable $client, float $timeout = 1.0): void
+function fakeRedis(callable $server, callable $client, float $timeout = 1.0, array $options = []): void
 {
     if (!function_exists('pcntl_fork')) {
         test()->markTestSkipped('Requires pcntl.');
@@ -72,7 +72,7 @@ function fakeRedis(callable $server, callable $client, float $timeout = 1.0): vo
     }
     fclose($listener);
     try {
-        $client(new RedisSocketExecutor($endpoint, commandTimeout: $timeout));
+        $client(new RedisSocketExecutor($endpoint, commandTimeout: $timeout, ...$options));
     } finally {
         pcntl_waitpid($pid,$status);
         if (!pcntl_wifexited($status) || pcntl_wexitstatus($status) !== 0) {
@@ -607,4 +607,44 @@ test('normalizing an IPv6 redirect does not expand the configured allowlist', fu
         $executor = new RedisSocketExecutor($nodes[0], cluster: true);
         expect(fn () => $executor->execute($script, ['{ipv6}:a'], [], true))->toThrow(BackendFailureException::class);
     }, '[::1]');
+});
+
+
+test('password-only authentication sends one exact binary-safe AUTH before submitting a script', function (): void {
+    $password = "example-test-password\r\n\0";
+    $script = 'return {"ok"}';
+    fakeRedis(static function ($connection) use ($password, $script): void {
+        if (readCommand($connection) !== ['AUTH', $password]) {
+            throw new RuntimeException('Unexpected password-only AUTH frame.');
+        }
+        fwrite($connection, "+OK\r\n");
+        if (readCommand($connection) !== ['EVALSHA', sha1($script), '1', 'key']) {
+            throw new RuntimeException('Mutation did not follow authentication.');
+        }
+        fwrite($connection, "*1\r\n$2\r\nok\r\n");
+        if (readCommand($connection) !== ['EVALSHA', sha1($script), '1', 'key']) {
+            throw new RuntimeException('Authentication was unnecessarily repeated.');
+        }
+        fwrite($connection, "*1\r\n$2\r\nok\r\n");
+    }, static function (RedisSocketExecutor $executor) use ($script): void {
+        expect($executor->execute($script, ['key'], [], true))->toBe(['ok']);
+        expect($executor->execute($script, ['key'], [], true))->toBe(['ok']);
+    }, options: ['password' => $password]);
+});
+
+test('failed password-only authentication cannot submit any mutation', function (): void {
+    $password = 'example-invalid-test-password';
+    fakeRedis(static function ($connection) use ($password): void {
+        if (readCommand($connection) !== ['AUTH', $password]) {
+            throw new RuntimeException('Unexpected AUTH frame.');
+        }
+        fwrite($connection, "-WRONGPASS invalid username-password pair\r\n");
+        stream_set_timeout($connection, 2);
+        if (fread($connection, 1) !== '' || !feof($connection)) {
+            throw new RuntimeException('Rejected AUTH did not close the connection.');
+        }
+    }, static function (RedisSocketExecutor $executor): void {
+        expect(fn () => $executor->execute('return {}', ['key'], [], true))
+            ->toThrow(BackendFailureException::class);
+    }, options: ['password' => $password]);
 });
