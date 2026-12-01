@@ -528,6 +528,89 @@ function cleanLogBudget(RedisSocketExecutor $transport, RedisKeyspace $space, ar
         array_map(static fn (RateLimitCharge $charge): string => $space->key($charge->key), $charges), [], true);
 }
 
+test('long mixed-policy trace preserves logical expiry and shared physical deadlines', function (): void {
+    [$redis, $clock, $transport, $space] = logBudgetFixture(1024, 4096);
+    $memory = new InMemoryBackend($clock, 32, 1024);
+    $slow = RateLimitCharge::from('mixed-ttl', 'slow', new FixedWindowPolicy(10000, 60000));
+    $policies = [
+        new FixedWindowPolicy(8, 11),
+        new SlidingWindowLogPolicy(8, 61),
+        new SlidingWindowCounterPolicy(8, 23),
+        new TokenBucketPolicy(8, 2, 33),
+        new GcraPolicy(8, 3, 83),
+    ];
+    $keys = array_map(static fn (int $i) => BucketKey::from('mixed-ttl', 'fast-' . $i), range(0, 4));
+    $all = [$slow];
+    foreach ($keys as $i => $key) {
+        $all[] = new RateLimitCharge($key, $policies[$i]);
+    }
+
+    try {
+        $first = new RateLimitBatch($slow, $all[1]);
+        expect(serialize($redis->consumeMany($first)))->toBe(serialize($memory->consumeMany($first)));
+        $initial = logBudgetState($transport, $space, $first->charges);
+        expect($initial[1])->toBe((string) ($clock->ms + 60000))
+            ->and($initial[3])->toBe($initial[1]);
+        $clock->ms += 11;
+        expect($redis->inspect($keys[0], $policies[0])->remaining)->toBe(8);
+        expect(logBudgetState($transport, $space, $first->charges))->toBe($initial);
+
+        // A physically retained but logically expired bucket admits a new policy.
+        $policies[0] = new SlidingWindowLogPolicy(8, 17);
+        expect(serialize($redis->consume($keys[0], $policies[0], 1)))
+            ->toBe(serialize($memory->consume($keys[0], $policies[0], 1)));
+        $clock->ms += 17;
+        $policies[0] = new FixedWindowPolicy(8, 11);
+
+        $random = new Random\Randomizer(new Random\Engine\Mt19937(617307));
+        $accepted = $denied = 0;
+        for ($i = 0; $i < 2000; ++$i) {
+            $clock->ms += $random->getInt(0, 31);
+            if ($i % 200 === 0) {
+                // Cross every logical deadline without relying on real sleep.
+                $clock->ms += 60000;
+            }
+            $index = $random->getInt(0, 4);
+            $other = ($index + $random->getInt(1, 4)) % 5;
+            $a = new RateLimitCharge($keys[$index], $policies[$index], $random->getInt(1, 8));
+            $b = new RateLimitCharge($keys[$other], $policies[$other], $random->getInt(1, 8));
+
+            if ($i % 11 === 0) {
+                $memory->reset($a->key, $a->policy);
+                $redis->reset($a->key, $a->policy);
+            } elseif ($i % 5 === 0) {
+                expect(serialize($redis->consume($a->key, $a->policy, $a->cost)))
+                    ->toBe(serialize($memory->consume($a->key, $a->policy, $a->cost)));
+            } else {
+                $batch = new RateLimitBatch($a, $slow, $b);
+                $before = logBudgetState($transport, $space, $batch->charges);
+                $actual = $redis->consumeMany($batch);
+                $expected = $memory->consumeMany($batch);
+                expect(serialize($actual))->toBe(serialize($expected));
+                $after = logBudgetState($transport, $space, $batch->charges);
+                if ($actual->accepted) {
+                    ++$accepted;
+                    $deadline = (string) ($clock->ms + max(array_map(
+                        static fn ($snapshot) => $snapshot->resetAfterMilliseconds, $actual->snapshots,
+                    )));
+                    expect([$after[1], $after[3], $after[5]])->toBe([$deadline, $deadline, $deadline]);
+                } else {
+                    ++$denied;
+                    expect($after)->toBe($before);
+                }
+            }
+
+            foreach ([$a, $b, $slow] as $charge) {
+                expect(serialize($redis->inspect($charge->key, $charge->policy)))
+                    ->toBe(serialize($memory->inspect($charge->key, $charge->policy)));
+            }
+        }
+        expect($accepted)->toBeGreaterThan(100)->and($denied)->toBeGreaterThan(100);
+    } finally {
+        cleanLogBudget($transport, $space, $all);
+    }
+});
+
 test('aggregate journal output limit rejects fresh batches without creating any record', function (): void {
     [$backend, $clock, $transport, $space] = logBudgetFixture(2, 2);
     $log = new SlidingWindowLogPolicy(2, 1000);
