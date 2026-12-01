@@ -208,7 +208,7 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
                     $sha = false;
                     continue;
                 }
-                if ($this->cluster && preg_match('/\A(MOVED|ASK) ([0-9]{1,5}) (\S+)\z/', $message, $parts) === 1) {
+                if (preg_match('/\A(MOVED|ASK) ([0-9]{1,5}) (\S+)\z/', $message, $parts) === 1) {
                     $target = $parts[3];
                     if (strrpos($target, ':') === 0) {
                         // Only ":port" means the current host. A literal
@@ -220,17 +220,28 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
                         $target = substr($node, 0, $hostEnd) . $target;
                     }
                     $target = self::normalizeNode($target);
-                    if ($target === null || (int) $parts[2] !== $slot || !isset($this->allowed[$target]) || $redirects >= $this->maxRedirects) {
-                        throw new BackendFailureException('Redis Cluster redirect rejected.');
+                    if (!$this->cluster) {
+                        // A genuine redirect rejects the command before
+                        // execution even when the caller disabled routing.
+                        // Validate its endpoint and slot before certifying
+                        // no commit; never follow it in standalone mode.
+                        if ($target !== null && (int) $parts[2] === ClusterSlot::of($keys[0])) {
+                            $this->discard($node);
+                            throw new BackendFailureException('Redis Cluster redirect requires cluster mode.');
+                        }
+                    } else {
+                        if ($target === null || (int) $parts[2] !== $slot || !isset($this->allowed[$target]) || $redirects >= $this->maxRedirects) {
+                            throw new BackendFailureException('Redis Cluster redirect rejected.');
+                        }
+                        ++$redirects;
+                        $node = $target;
+                        $asking = $parts[1] === 'ASK';
+                        $sha = true;
+                        if (!$asking) {
+                            $this->slots[$slot] = $node;
+                        }
+                        continue;
                     }
-                    ++$redirects;
-                    $node = $target;
-                    $asking = $parts[1] === 'ASK';
-                    $sha = true;
-                    if (!$asking) {
-                        $this->slots[$slot] = $node;
-                    }
-                    continue;
                 }
                 if (str_starts_with($message, 'CROSSSLOT ')) {
                     throw new UnsupportedPolicyException('Redis rejected a cross-slot operation.');

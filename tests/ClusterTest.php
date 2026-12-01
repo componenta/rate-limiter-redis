@@ -36,6 +36,13 @@ test('real three-primary cluster routes across slots and shares same-slot atomic
             expect($first->consume($key,$policy,2)->accepted)->toBeTrue();
             expect($second->inspect($key,$policy)->remaining)->toBe(1);
         }
+        // A non-cluster executor connected to the wrong real primary
+        // receives a server-side MOVED rejection. It must not debit quota
+        // or misclassify the rejection as an uncertain mutation.
+        $standalone = new RedisBackend(new RedisSocketExecutor($nodes[0]), $space);
+        expect(fn () => $standalone->consume($keys[1], $policy, 1))
+            ->toThrow(\Componenta\RateLimiter\Exception\BackendFailureException::class, 'Redis Cluster redirect requires cluster mode.');
+        expect($second->inspect($keys[1], $policy)->remaining)->toBe(1);
         expect(fn () => $second->consumeMany(new RateLimitBatch(
             new RateLimitCharge($keys[0],$policy),
             new RateLimitCharge($keys[1],$policy),
@@ -98,6 +105,10 @@ test('resharding uses ASK without caching a temporary owner and rejects split ba
     expect(fn()=> $backend->consumeMany(new RateLimitBatch($a,$b)))
         ->toThrow(\Componenta\RateLimiter\Exception\BackendFailureException::class);
     expect($backend->inspect($a->key,$policy)->remaining)->toBe(3);
+    $standalone = new RedisBackend(new RedisSocketExecutor($sourceNode), $space);
+    expect(fn () => $standalone->consume($b->key, $policy, 1))
+        ->toThrow(\Componenta\RateLimiter\Exception\BackendFailureException::class, 'Redis Cluster redirect requires cluster mode.');
+    expect($backend->inspect($b->key, $policy)->remaining)->toBe(4);
     // Missing key routes via ASK to destination; subsequent existing key
     // must continue to be handled by the source, not a cached ASK owner.
     expect($backend->consume($b->key,$policy,1)->accepted)->toBeTrue();

@@ -124,6 +124,50 @@ test('lost read response is not a possible quota debit', function (): void {
 });
 
 
+test('standalone mode rejects valid cluster redirects as known failures without following them', function (string $redirect, bool $mutating): void {
+    $script = 'return {"ok"}';
+    $key = '{standalone}:key';
+    $slot = \Componenta\RateLimiter\Redis\Internal\ClusterSlot::of($key);
+    fakeRedisPair(static function ($listeners, $nodes) use ($redirect, $script, $key, $slot): void {
+        $seed = acceptClusterPeer($listeners[0]);
+        requireRedisCommand($seed, ['EVALSHA', sha1($script), '1', $key]);
+        fwrite($seed, "-$redirect $slot {$nodes[1]}\r\n");
+        $read = [$seed, ...$listeners];
+        $write = $except = null;
+        if (stream_select($read, $write, $except, 2) !== 1 || $read[0] !== $seed
+            || fread($seed, 1) !== '' || !feof($seed)) {
+            throw new RuntimeException('Client followed a redirect or kept a rejected standalone connection.');
+        }
+        fclose($seed);
+    }, static function ($nodes) use ($script, $key, $mutating): void {
+        $executor = new RedisSocketExecutor($nodes[0]);
+        expect(fn () => $executor->execute($script, [$key], [], $mutating))
+            ->toThrow(BackendFailureException::class, 'Redis Cluster redirect requires cluster mode.');
+    });
+})->with([['MOVED', true], ['ASK', true], ['MOVED', false], ['ASK', false]]);
+
+test('malformed standalone redirect metadata cannot certify a known mutation rejection', function (string $redirect, string $target, int $slotDelta): void {
+    $key = '{standalone}:key';
+    $slot = \Componenta\RateLimiter\Redis\Internal\ClusterSlot::of($key);
+    fakeRedis(static function ($connection, $listener) use ($redirect, $target, $slot, $slotDelta): void {
+        readCommand($connection);
+        fwrite($connection, "-$redirect " . ($slot + $slotDelta) . " $target\r\n");
+        $read = [$connection, $listener];
+        $write = $except = null;
+        if (stream_select($read, $write, $except, 2) !== 1 || $read[0] !== $connection
+            || fread($connection, 1) !== '' || !feof($connection)) {
+            throw new RuntimeException('Malformed redirect did not close the connection without replay.');
+        }
+    }, static function (RedisSocketExecutor $executor) use ($key): void {
+        expect(fn () => $executor->execute('return {}', [$key], [], true))
+            ->toThrow(IndeterminateOperationException::class);
+    });
+})->with([
+    ['MOVED', '127.0.0.1:6379', 1],
+    ['ASK', '127.0.0.1:0', 0],
+    ['MOVED', 'invalid/host:6379', 0],
+]);
+
 test('confirmed server rejection is not an indeterminate mutation or retry', function (string $reply): void {
     fakeRedis(static function ($connection, $listener) use ($reply): void {
         readCommand($connection);
