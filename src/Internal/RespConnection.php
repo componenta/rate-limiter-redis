@@ -18,16 +18,17 @@ final class RespConnection
         $ssl = [
             'verify_peer' => true, 'verify_peer_name' => true, 'allow_self_signed' => false,
         ];
+        $peerName = null;
         if (str_starts_with($uri, 'tls://')) {
-            // Keep identity validation enabled and exclude obsolete TLS versions.
-            $ssl['crypto_method'] = STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT;
-            // PHP's implicit peer-name extraction from a bracketed IPv6
-            // socket URI can fail to match an otherwise correct IP SAN.
-            // Use the unbracketed literal as the certificate identity,
-            // never a DNS alias or an option supplied by the caller.
-            if (preg_match('/\Atls:\/\/\[([0-9A-Fa-f:.]+)\]:[0-9]+\z/', $uri, $matches) === 1) {
-                $ssl['peer_name'] = $matches[1];
+            if (preg_match('/\Atls:\/\/(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+):[0-9]+\z/', $uri, $matches) !== 1) {
+                throw new \RuntimeException('Invalid Redis TLS endpoint.');
             }
+            $peerName = trim($matches[1], '[]');
+            // Keep native chain/name checks enabled. Explicit peer_name
+            // also avoids PHP's bracketed IPv6 URI extraction problem.
+            $ssl['crypto_method'] = STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT;
+            $ssl['peer_name'] = $peerName;
+            $ssl['capture_peer_cert'] = true;
             $ssl += $tlsOptions;
         }
         $context = stream_context_create(['ssl' => $ssl]);
@@ -36,6 +37,13 @@ final class RespConnection
             throw new \RuntimeException('Redis connection failed.');
         }
         $this->stream = $stream;
+        if ($peerName !== null) {
+            $certificate = stream_context_get_options($stream)['ssl']['peer_certificate'] ?? null;
+            if (!$certificate instanceof \OpenSSLCertificate || !TlsCertificateIdentity::matches($certificate, $peerName)) {
+                $this->close();
+                throw new \RuntimeException('Redis certificate subject alternative name does not match the endpoint.');
+            }
+        }
         if (!stream_set_blocking($stream, true)) {
             $this->close();
             throw new \RuntimeException('Cannot configure Redis socket.');

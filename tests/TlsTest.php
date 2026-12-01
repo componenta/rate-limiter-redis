@@ -123,14 +123,14 @@ test('an unresponsive TLS peer cannot consume the default PHP socket timeout', f
  * PHP TLS peer. No real Redis admin settings or external hosts are required.
  * The peer must observe a command only on the authenticated connection.
  */
-function ipv6TlsPeer(string $certificate, string $key, int $protocol, bool $valid, callable $client): void
+function ipv6TlsPeer(string $certificate, string $key, int $protocol, bool $valid, callable $client, string $host = '[::1]'): void
 {
     $context = stream_context_create(['ssl' => [
         'local_cert' => $certificate,
         'local_pk' => $key,
         'verify_peer' => false,
     ]]);
-    $listener = @stream_socket_server('tcp://[::1]:0', $errno, $error, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $context);
+    $listener = @stream_socket_server('tcp://' . $host . ':0', $errno, $error, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $context);
     if ($listener === false) {
         test()->markTestSkipped('Requires IPv6 loopback.');
     }
@@ -225,4 +225,40 @@ test('IPv6 TLS verifies the literal IP SAN for both supported TLS versions', fun
             $executor = new RedisSocketExecutor($endpoint, tls: true, tlsCaFile: $ca);
             expectTlsConnectionFailure(fn () => $operation($executor));
         });
+})->with([STREAM_CRYPTO_METHOD_TLSv1_2_SERVER, STREAM_CRYPTO_METHOD_TLSv1_3_SERVER]);
+
+
+test('trusted certificates with a matching common name but missing or wrong typed SAN never receive AUTH or Lua', function (int $protocol): void {
+    $dir = getenv('REDIS_TLS_FIXTURES');
+    if ($dir === false || $dir === '' || !function_exists('pcntl_fork')) {
+        test()->markTestSkipped('Requires TLS fixtures and pcntl.');
+    }
+    $ca = $dir . '/ca.crt';
+    foreach ([
+        ['cn-ipv6', '[::1]', false, false],
+        ['wrong-ipv6-san', '[::1]', false, false],
+        ['cn-ipv4', '127.0.0.1', false, false],
+        ['wrong-ipv4-san', '127.0.0.1', false, false],
+        ['cn-dns', '127.0.0.1', true, false],
+        ['wrong-dns-san', '127.0.0.1', true, false],
+        ['ipv4', '127.0.0.1', false, true],
+        ['server', '127.0.0.1', true, true],
+    ] as [$name,$listen,$dns,$valid]) {
+        ipv6TlsPeer($dir . '/' . $name . '.crt', $dir . '/' . $name . '.key', $protocol, $valid,
+            static function (string $endpoint) use ($ca,$dns,$valid): void {
+                if ($dns) {
+                    $endpoint = str_replace('127.0.0.1', 'localhost', $endpoint);
+                }
+                // On rejection even authentication must not be sent.
+                $executor = new RedisSocketExecutor($endpoint, tls: true, tlsCaFile: $ca,
+                    password: $valid ? null : 'test-only-password');
+                $call = static fn () => $executor->execute('return {"ok"}', ['ipv6-tls'], [], true);
+                if ($valid) {
+                    expect($call())->toBe(['ok']);
+                    $executor->close();
+                } else {
+                    expectTlsConnectionFailure($call);
+                }
+            }, $listen);
+    }
 })->with([STREAM_CRYPTO_METHOD_TLSv1_2_SERVER, STREAM_CRYPTO_METHOD_TLSv1_3_SERVER]);
