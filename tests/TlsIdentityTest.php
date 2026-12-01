@@ -101,6 +101,7 @@ test('legacy numeric addresses and invalid DNS identifiers never match a DNS SAN
 })->with([
     '127.1','127.000.0.1','2130706433','0x7f000001','017700000001',
     '127.0.0.1.','127.0.0.1','redis..example','-redis.example','redis-.example',
+    "127.0.0.1\0junk", "redis\0.example",
     str_repeat('a',64) . '.example',
 ]);
 

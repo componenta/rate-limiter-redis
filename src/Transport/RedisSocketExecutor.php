@@ -117,6 +117,11 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
             return $canonical === false ? null : '[' . $canonical . ']:' . $port;
         }
 
+        // Reject non-host bytes before inet_pton: PHP throws ValueError
+        // for NUL input instead of returning false.
+        if (preg_match('/\A[A-Za-z0-9.-]{1,253}\z/', $host) !== 1) {
+            return null;
+        }
         if (inet_pton($host) !== false || DnsName::isUnambiguous($host)) {
             return $host . ':' . $port;
         }

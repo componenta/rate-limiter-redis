@@ -33,7 +33,7 @@ final class TlsCertificateIdentity
     /** The DER certificate is already verified by OpenSSL on the TLS stream. */
     public static function matchesDer(string $der, string $host): bool
     {
-        if (strlen($der) > self::MAX_CERTIFICATE_BYTES || $host === '') {
+        if (strlen($der) > self::MAX_CERTIFICATE_BYTES || $host === '' || str_contains($host, "\0")) {
             return false;
         }
         try {
