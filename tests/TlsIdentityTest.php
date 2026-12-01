@@ -93,3 +93,23 @@ test('missing duplicated truncated or noncanonical certificate SAN data fails cl
         expect(TlsCertificateIdentity::matchesDer(substr($valid,0,$i),'127.0.0.1'))->toBeFalse();
     }
 });
+
+
+test('legacy numeric addresses and invalid DNS identifiers never match a DNS SAN', function (string $host): void {
+    $der = tlsDerCertificate(tlsDerSan(tlsDerField(0x82, $host)));
+    expect(TlsCertificateIdentity::matchesDer($der,$host))->toBeFalse();
+})->with([
+    '127.1','127.000.0.1','2130706433','0x7f000001','017700000001',
+    '127.0.0.1.','127.0.0.1','redis..example','-redis.example','redis-.example',
+    str_repeat('a',64) . '.example',
+]);
+
+test('unambiguous DNS labels containing digits and a trailing root dot still match', function (): void {
+    $der = tlsDerCertificate(tlsDerSan(
+        tlsDerField(0x82,'123.example') . tlsDerField(0x82,'*.cache.example.')
+        . tlsDerField(0x82,'redis-2.example')
+    ));
+    foreach (['123.example','REDIS-2.EXAMPLE.','42.cache.example','node.cache.example.'] as $name) {
+        expect(TlsCertificateIdentity::matchesDer($der,$name))->toBeTrue();
+    }
+});

@@ -536,3 +536,24 @@ test('bytewise slot calculation matches the polynomial reference for every two-b
     expect(ClusterSlot::of('{}{later}'))->toBe(referenceRedisClusterSlot('{}{later}'));
     expect(ClusterSlot::of('{x}{y}'))->toBe(ClusterSlot::of('x'));
 });
+
+
+test('numeric aliases cannot enter the Redis endpoint allowlist as DNS identities', function (string $host): void {
+    expect(fn () => new RedisSocketExecutor($host . ':6379'))->toThrow(InvalidArgumentException::class);
+    expect(fn () => new RedisSocketExecutor(cluster: true, clusterNodes: [$host . ':6380']))
+        ->toThrow(InvalidArgumentException::class);
+})->with([
+    '127.1', '127.0.1', '127.000.0.1', '127.0.0.01',
+    '2130706433', '0x7f000001', '0X7F000001', '017700000001',
+    '0x7f.0.0.1', '0177.1', '127.0.0.1.', '127.1.',
+    'redis..example', '-redis.example', 'redis-.example', '.',
+    str_repeat('a',64) . '.example',
+]);
+
+test('valid literal and DNS hosts retain their exact configured identity', function (string $host): void {
+    $executor = new RedisSocketExecutor($host . ':6379');
+    expect($executor->__debugInfo()['seed'])->toBe($host . ':6379');
+})->with([
+    '127.0.0.1', '192.0.2.1', 'redis', 'redis-2', 'Redis.Example',
+    '123.example', '0x7f.example', 'redis.example.', str_repeat('a',63) . '.example',
+]);

@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Componenta\RateLimiter\Redis\Transport;
 
 use Componenta\RateLimiter\Exception\{BackendCapacityException, BackendFailureException, IndeterminateOperationException, UnsupportedPolicyException};
-use Componenta\RateLimiter\Redis\Internal\{ClusterSlot, RedisError, RespConnection};
+use Componenta\RateLimiter\Redis\Internal\{ClusterSlot, DnsName, RedisError, RespConnection};
 use Componenta\RateLimiter\Redis\RedisScriptExecutorInterface;
 
 /**
@@ -117,7 +117,10 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
             return $canonical === false ? null : '[' . $canonical . ']:' . $port;
         }
 
-        return preg_match('/\A[A-Za-z0-9.-]{1,253}\z/', $host) === 1 ? $host . ':' . $port : null;
+        if (inet_pton($host) !== false || DnsName::isUnambiguous($host)) {
+            return $host . ':' . $port;
+        }
+        return null;
     }
 
     /**

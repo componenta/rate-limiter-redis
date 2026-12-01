@@ -105,6 +105,9 @@ final class TlsCertificateIdentity
         [, $names] = self::read($san, $offset, 0x30);
         self::end($san, $offset);
         $ip = inet_pton($host);
+        if ($ip === false && !DnsName::isUnambiguous($host)) {
+            return false;
+        }
         $matched = false;
         $offset = 0;
         while ($offset < strlen($names)) {
@@ -126,7 +129,8 @@ final class TlsCertificateIdentity
     {
         // ASCII A-labels only (as required by the endpoint configuration).
         // A wildcard must constitute the complete left-most label.
-        if (preg_match('/\A(?:\*\.)?[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.?\z/', $name) !== 1) {
+        $dns = str_starts_with($name, '*.') ? substr($name, 2) : $name;
+        if (!DnsName::isUnambiguous($dns)) {
             return false;
         }
         $name = strtolower($name);
