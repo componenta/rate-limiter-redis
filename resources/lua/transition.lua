@@ -147,7 +147,10 @@ local function decode(raw, logBudget)
         elseif p.a == "counter" then
             local prev,cur=a,number(fields())
             local b=w-(last-floorDiv(last,w)*w)
+            -- Time is nonnegative. Before the first aligned window has
+            -- ended, there cannot have been any previous-window debits.
             if prev == nil or not positive(cur) or prev > c or cur > c
+                or (prev>0 and last<w)
                 or prev*b > (c-cur)*w or expiry ~= last+b+w then return nil, "state" end
             s.prev,s.cur=prev,cur
         else

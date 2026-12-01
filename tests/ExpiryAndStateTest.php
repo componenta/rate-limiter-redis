@@ -452,3 +452,62 @@ test('high-rate continuous debt residues remain exact near the scaled integer ce
         $executor->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
     }
 })->with([false, true]);
+
+
+test('a sliding counter cannot have previous-window usage before its first boundary', function (): void {
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '') {
+        test()->markTestSkipped('Requires real Redis.');
+    }
+    require_once __DIR__ . '/Support/ControlledRedisClock.php';
+    $clock = new \Componenta\RateLimiter\Tests\TestClock();
+    $clock->ms = (int) (microtime(true) * 1000) + 600000;
+    $executor = new RedisSocketExecutor($endpoint);
+    $space = new RedisKeyspace('first-counter-window:' . bin2hex(random_bytes(12)));
+    // A valid but very large window makes the Unix first aligned window
+    // observable while keeping the real Redis physical deadline in the future.
+    $window = $clock->ms + 1000;
+    $policy = new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(4, $window);
+    $backend = new RedisBackend(
+        new ControlledRedisClock($executor, $clock),
+        $space,
+        new \Componenta\RateLimiter\Redis\RedisBackendOptions(maxRecoveryHorizonMilliseconds: 2 * $window),
+    );
+    $key = BucketKey::from('invariants', 'first-counter-window');
+    $redisKey = $space->key($key);
+    $state = static fn (): array => $executor->execute(
+        'return {redis.call("GET",KEYS[1]),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}', [$redisKey], [], false,
+    );
+    $set = static function (string $raw, string $ttl) use ($executor, $redisKey): void {
+        expect($executor->execute(
+            'redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}', [$redisKey], [$raw, $ttl], true,
+        ))->toBe(['ok']);
+    };
+
+    try {
+        expect($backend->consume($key, $policy, 1)->accepted)->toBeTrue();
+        [$raw, $ttl] = $state();
+        $fields = explode('|', $raw);
+        expect(array_slice($fields, 8))->toBe(['0', '1']);
+        $corrupt = implode('|', array_replace($fields, [8 => '1']));
+        $set($corrupt, $ttl);
+        // All other bounds and the fingerprint, logical expiry and physical
+        // TTL remain valid; only previous usage in window zero is impossible.
+        expect(fn () => $backend->inspect($key, $policy))->toThrow(InvalidStoredStateException::class);
+        expect(fn () => $backend->consume($key, $policy, 1))->toThrow(InvalidStoredStateException::class);
+        expect(fn () => $backend->reset($key, $policy))->toThrow(InvalidStoredStateException::class);
+        expect($state())->toBe([$corrupt, $ttl]);
+
+        $set($raw, $ttl);
+        expect($backend->inspect($key, $policy)->remaining)->toBe(3);
+        $clock->ms = $window;
+        expect($backend->consume($key, $policy, 1)->snapshot->remaining)->toBe(2);
+        // The identical counts are valid once the first boundary has passed.
+        [$second, $secondTtl] = $state();
+        expect(array_slice(explode('|', $second), 8))->toBe(['1', '1']);
+        expect($secondTtl)->toBe((string) (3 * $window));
+        expect($backend->inspect($key, $policy)->remaining)->toBe(2);
+    } finally {
+        $executor->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
+    }
+});
