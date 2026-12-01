@@ -16,7 +16,10 @@ function expectTlsConnectionFailure(callable $operation): void
 {
     $unexpected = [];
     set_error_handler(static function (int $severity, string $message) use (&$unexpected): bool {
-        if ($severity !== E_WARNING || !str_starts_with($message, 'stream_socket_client():')) {
+        $expected = str_starts_with($message, 'stream_socket_client():')
+            || str_starts_with($message, 'fwrite(): SSL')
+            || str_starts_with($message, 'fread(): SSL');
+        if ($severity !== E_WARNING || !$expected) {
             $unexpected[] = $message;
         }
         return true;

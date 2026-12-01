@@ -129,7 +129,6 @@ jobs:
     runs-on: ubuntu-latest
     env:
       REDIS_TLS_ENDPOINT: 'localhost:7200'
-      REDIS_TLS_FIXTURES: '${{ runner.temp }}/redis-tls'
     steps:
       - uses: actions/checkout@v4
       - uses: shivammathur/setup-php@v2
@@ -140,6 +139,8 @@ jobs:
       - name: Generate ephemeral certificates and start mutual TLS Redis
         run: |
           set -euo pipefail
+          export REDIS_TLS_FIXTURES="$RUNNER_TEMP/redis-tls"
+          echo "REDIS_TLS_FIXTURES=$REDIS_TLS_FIXTURES" >> "$GITHUB_ENV"
           mkdir -p "$REDIS_TLS_FIXTURES"
           cd "$REDIS_TLS_FIXTURES"
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Redis test CA' -keyout ca.key -out ca.crt
@@ -167,3 +168,29 @@ jobs:
       - run: composer test -- --filter=TlsTest
       - if: always()
         run: docker rm -f rl-tls || true
+
+  mutation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      redis:
+        image: redis:8.4
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      REDIS_ENDPOINT: '127.0.0.1:6379'
+      REDIS_ATOMIC: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          tools: composer:v2
+          coverage: pcov
+      - run: composer config repositories.rate-limiter vcs https://github.com/componenta/rate-limiter.git
+      - run: composer install --no-interaction --prefer-dist
+      - run: composer test:mutation -- --parallel --processes=4

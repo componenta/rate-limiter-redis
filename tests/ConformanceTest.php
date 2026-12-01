@@ -218,3 +218,160 @@ test('planned records and aggregate batch byte budgets never cause partial debit
         expect($backend->inspect($charge->key,$charge->policy)->remaining)->toBe(2);
     }
 });
+
+
+/** Test-only transformation: no production timestamp or script mutation API. */
+final class MutatedLuaExecutor implements RedisScriptExecutorInterface
+{
+    public function __construct(
+        private readonly RedisScriptExecutorInterface $inner,
+        private readonly string $needle,
+        private readonly string $replacement,
+    ) {}
+
+    public function execute(string $script,array $keys,array $arguments,bool $mutating):array
+    {
+        if (substr_count($script,$this->needle)!==1) {
+            throw new LogicException('Mutation target must match exactly once.');
+        }
+        return $this->inner->execute(str_replace($this->needle,$this->replacement,$script),$keys,$arguments,$mutating);
+    }
+}
+
+/**
+ * Run one independent deterministic trace against either the real script or a
+ * single targeted mutant. Returning every result preserves the expected
+ * snapshots and retry timing rather than merely checking for a rejection.
+ * Unexpected domain errors are recorded so a semantic mismatch is visible;
+ * infrastructure/protocol errors must fail the test, not kill a mutant.
+ */
+function luaMutationTrace(string $scenario,?array $mutation=null):array
+{
+    $endpoint=getenv('REDIS_ENDPOINT');
+    if ($endpoint===false || $endpoint==='') {
+        test()->markTestSkipped('Requires real Redis.');
+    }
+    if ($scenario==='batch' && getenv('REDIS_ATOMIC')!=='1') {
+        test()->markTestSkipped('Requires Redis 8.4+.');
+    }
+    $clock=new TestClock();
+    $clock->ms=(int)(microtime(true)*1000)+600000;
+    // Align deterministic traces to a 100-ms boundary.
+    $clock->ms-=($clock->ms%100);
+    $space=new RedisKeyspace('mutation:' . bin2hex(random_bytes(8)),'mutation');
+    $transport=new RedisSocketExecutor($endpoint);
+    $executor=new ControlledRedisClock($transport,$clock);
+    if ($mutation!==null) { $executor=new MutatedLuaExecutor($executor,...$mutation); }
+    $backend=new RedisAtomicBackend($executor,$space);
+    $key=BucketKey::from('trace','a');
+    $other=BucketKey::from('trace','b');
+    $memory=new InMemoryBackend($clock,10,1024);
+    $actual=[];
+    $expected=[];
+    $policies=[];
+    $record=static function(callable $reference,callable $subject)use(&$actual,&$expected):void {
+        $get=static function(callable $call):array {
+            try {
+                return ['value',serialize($call())];
+            } catch (\Componenta\RateLimiter\Exception\PolicyMismatchException|\Componenta\RateLimiter\Exception\InvalidStoredStateException $e) {
+                return ['exception',$e::class];
+            }
+        };
+        $expected[]=$get($reference);
+        $actual[]=$get($subject);
+    };
+    $consume=static function($key,$policy,int $cost)use($record,$memory,$backend,&$policies):void {
+        $policies[$key->digest]=[$key,$policy];
+        $record(fn()=> $memory->consume($key,$policy,$cost),fn()=> $backend->consume($key,$policy,$cost));
+    };
+    $inspect=static function($key,$policy)use($record,$memory,$backend):void {
+        $record(fn()=> $memory->inspect($key,$policy),fn()=> $backend->inspect($key,$policy));
+    };
+    try {
+        switch($scenario) {
+            case 'fixed':
+                $p=new FixedWindowPolicy(4,100);
+                $consume($key,$p,2);
+                $inspect($key,$p);
+                $clock->ms+=100;
+                $consume($key,$p,1);
+                break;
+            case 'log':
+                $p=new SlidingWindowLogPolicy(10,100);
+                $consume($key,$p,2);
+                $consume($key,$p,3);
+                $clock->ms+=20;
+                $consume($key,$p,4);
+                $consume($key,$p,7);
+                $clock->ms+=80;
+                $inspect($key,$p);
+                break;
+            case 'counter':
+                $p=new SlidingWindowCounterPolicy(10,100);
+                $consume($key,$p,10);
+                $clock->ms+=125;
+                $inspect($key,$p);
+                $consume($key,$p,3);
+                break;
+            case 'token':
+                $p=new TokenBucketPolicy(10,3,100);
+                $consume($key,$p,10);
+                $clock->ms+=34;
+                $inspect($key,$p);
+                $consume($key,$p,1);
+                break;
+            case 'gcra':
+                $p=new GcraPolicy(10,3,100);
+                $consume($key,$p,10);
+                $clock->ms+=34;
+                $inspect($key,$p);
+                $consume($key,$p,1);
+                break;
+            case 'identity':
+                $p=new FixedWindowPolicy(4,100);
+                $consume($key,$p,2);
+                $inspect($key,new FixedWindowPolicy(5,100));
+                $inspect($key,$p);
+                break;
+            case 'batch':
+                $a=new RateLimitCharge($key,new FixedWindowPolicy(4,100),4);
+                $b=new RateLimitCharge($other,new SlidingWindowLogPolicy(5,200),5);
+                $policies[$key->digest]=[$key,$a->policy];
+                $policies[$other->digest]=[$other,$b->policy];
+                $batch=new RateLimitBatch($a,$b);
+                $record(fn()=> $memory->consumeMany($batch),fn()=> $backend->consumeMany($batch));
+                $record(fn()=> $memory->consumeMany($batch),fn()=> $backend->consumeMany($batch));
+                $clock->ms+=100;
+                $inspect($key,$a->policy);
+                $inspect($other,$b->policy);
+                break;
+            default:
+                throw new LogicException('Unknown mutation trace.');
+        }
+        return [$expected,$actual];
+    } finally {
+        // A mutant may deliberately produce invalid state. Delete only the
+        // exact isolated test keys, not through its mutated state decoder.
+        foreach ($policies as [$bucket,$policy]) {
+            $transport->execute('return {tostring(redis.call("DEL",KEYS[1]))}',[$space->key($bucket)],[],true);
+        }
+    }
+}
+
+test('curated Lua mutants are rejected by deterministic reference traces', function(string $scenario,string $needle,string $replacement):void {
+    [$expected,$original]=luaMutationTrace($scenario);
+    expect($original)->toBe($expected);
+    [$expected,$mutant]=luaMutationTrace($scenario,[$needle,$replacement]);
+    expect($mutant)->not->toBe($expected);
+})->with([
+    ['fixed','after,afterReset,payload=rem-k,start+w-now,{start,used+k}',
+        'after,afterReset,payload=rem-k,start+w-now,{start,math.min(c,used+k+1)}'],
+    ['log','now-entries[first]>=w','now-entries[first]>w'],
+    ['log','dec(entries[i+1]+k)','dec(entries[i+1])'],
+    ['counter','local free=(c-cur)*w-prev*b','local free=(c-cur)*w-prev*w'],
+    ['token','debt=s.debt-elapsed*w','debt=s.debt'],
+    ['gcra','debt=s.debt-elapsed*w','debt=s.debt'],
+    ['identity','if s and not samePolicy(s.p,p) then','if false and s and not samePolicy(s.p,p) then'],
+    ['batch','maxRetry=math.max(maxRetry,next.retry)','maxRetry=next.retry == 0 and maxRetry or math.min(maxRetry == 0 and next.retry or maxRetry,next.retry)'],
+    ['batch','latest=math.max(latest,expiry)','latest=latest==0 and expiry or math.min(latest,expiry)'],
+]);

@@ -421,3 +421,43 @@ test('cluster redirect target allowlist slot and redirect budget are enforced be
         expect(fn()=> $executor->execute($script,['{key}:a'],[],true))->toThrow(BackendFailureException::class);
     });
 })->with(['not-allowed','wrong-slot','budget']);
+
+
+test('lost acknowledgement of a real atomic batch or reset is not replayed', function (string $operation):void {
+    $endpoint=getenv('REDIS_ENDPOINT');
+    if ($endpoint===false || $endpoint==='' || getenv('REDIS_ATOMIC')!=='1') {
+        test()->markTestSkipped('Requires real Redis 8.4+.');
+    }
+    $space=new \Componenta\RateLimiter\Redis\RedisKeyspace('lost-batch:' . bin2hex(random_bytes(8)),'batch');
+    $backend=new \Componenta\RateLimiter\Redis\RedisAtomicBackend(new RedisSocketExecutor($endpoint),$space);
+    $a=\Componenta\RateLimiter\RateLimitCharge::from('api','a',new \Componenta\RateLimiter\Policy\FixedWindowPolicy(3,60000));
+    $b=\Componenta\RateLimiter\RateLimitCharge::from('api','b',new \Componenta\RateLimiter\Policy\FixedWindowPolicy(5,60000));
+    $batch=new \Componenta\RateLimiter\RateLimitBatch($a,$b);
+    // Warm script and create state for reset case.
+    expect($backend->consumeMany($batch)->accepted)->toBeTrue();
+    try {
+        fakeRedis(static function($connection,$listener)use($endpoint,$operation):void {
+            $command=readCommand($connection);
+            $primary=new \Componenta\RateLimiter\Redis\Internal\RespConnection('tcp://' . $endpoint,1.0,1.0);
+            $reply=$primary->request($command);
+            if (!is_array($reply) || $reply[0]!=='ok' || ($operation==='batch' && $reply[1]!=='1')) {
+                throw new RuntimeException('Expected actual committed mutation.');
+            }
+            fclose($connection);
+            $retry=@stream_socket_accept($listener,0.2);
+            if ($retry!==false) {
+                fclose($retry);
+                throw new RuntimeException('Unexpected replay of committed mutation.');
+            }
+        },static function(RedisSocketExecutor $executor)use($space,$a,$batch,$operation):void {
+            $proxied=new \Componenta\RateLimiter\Redis\RedisAtomicBackend($executor,$space);
+            expect(fn()=> $operation==='batch' ? $proxied->consumeMany($batch) : $proxied->reset($a->key,$a->policy))
+                ->toThrow(IndeterminateOperationException::class);
+        });
+        expect($backend->inspect($a->key,$a->policy)->remaining)->toBe($operation==='batch'?1:3);
+        expect($backend->inspect($b->key,$b->policy)->remaining)->toBe($operation==='batch'?3:4);
+    } finally {
+        $backend->reset($a->key,$a->policy);
+        $backend->reset($b->key,$b->policy);
+    }
+})->with(['batch','reset']);

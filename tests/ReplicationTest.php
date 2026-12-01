@@ -50,3 +50,37 @@ test('read-only replica refuses every quota operation and promotion preserves re
     expect($follower->inspect($key,$policy)->remaining)->toBe(0);
     $follower->reset($key,$policy);
 });
+
+
+test('a debit acknowledged by an isolated primary can be lost when a stale replica is promoted', function (): void {
+    $configured=getenv('REDIS_REPLICATION_NODES');
+    if ($configured===false || $configured==='' || getenv('REDIS_TEST_ADMIN')!=='1') {
+        test()->markTestSkipped('Requires disposable primary and replica with admin tests enabled.');
+    }
+    [$oldPrimary,$oldReplica]=explode(',',$configured);
+    // Previous controlled role reversal may have run; establish the role
+    // order explicitly and isolate the follower before submitting the debit.
+    $primary=new RespConnection('tcp://' . $oldPrimary,1.0,2.0);
+    $replica=new RespConnection('tcp://' . $oldReplica,1.0,2.0);
+    expect($primary->request(['REPLICAOF','NO','ONE']))->toBe('OK');
+    // Keep the replica read-only but unable to receive the new write.
+    expect($replica->request(['REPLICAOF','127.0.0.1','1']))->toBe('OK');
+    $space=new RedisKeyspace('unreplicated:' . bin2hex(random_bytes(8)));
+    $key=BucketKey::from('replica','lost-debit');
+    $policy=new FixedWindowPolicy(2,60000);
+    $leader=new RedisBackend(new RedisSocketExecutor($oldPrimary),$space);
+    $follower=new RedisBackend(new RedisSocketExecutor($oldReplica),$space);
+    expect($leader->consume($key,$policy,2)->accepted)->toBeTrue();
+    expect($leader->inspect($key,$policy)->remaining)->toBe(0);
+    expect($replica->request(['GET',$space->key($key)]))->toBeNull();
+    // Fence the old primary by demoting it, then promote the stale replica.
+    // This is a deterministic model of lost replication, not automatic
+    // Sentinel/Cluster failover or a guarantee against split-brain.
+    $colon=strrpos($oldReplica,':');
+    expect($primary->request(['REPLICAOF',substr($oldReplica,0,$colon),substr($oldReplica,$colon+1)]))->toBe('OK');
+    expect($replica->request(['REPLICAOF','NO','ONE']))->toBe('OK');
+    expect(fn()=> $leader->inspect($key,$policy))->toThrow(BackendFailureException::class);
+    expect($follower->inspect($key,$policy)->remaining)->toBe(2);
+    expect($follower->consume($key,$policy,2)->accepted)->toBeTrue();
+    $follower->reset($key,$policy);
+});
