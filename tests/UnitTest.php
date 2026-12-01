@@ -379,8 +379,7 @@ test('accepted counter snapshots must include a complete following window', func
     }
 });
 
-test('continuous snapshots and retry bounds match an exhaustive small-credit oracle', function (bool $gcra, int $period, int $rate): void {
-    $capacity = 3;
+test('continuous snapshots and retry bounds match an exhaustive reachable-credit oracle', function (bool $gcra, int $capacity, int $period, int $rate): void {
     $policy = $gcra
         ? new \Componenta\RateLimiter\Policy\GcraPolicy($capacity, $rate, $period)
         : new \Componenta\RateLimiter\Policy\TokenBucketPolicy($capacity, $rate, $period);
@@ -393,29 +392,48 @@ test('continuous snapshots and retry bounds match an exhaustive small-credit ora
     $possibleDenied = [];
     $horizon = 0;
 
-    // Enumerate all representable credit states and simulate individual
-    // refill ticks. Do not reuse the production debt-interval arithmetic.
-    for ($credit = 0; $credit <= $maximum; ++$credit) {
-        $remaining = intdiv($credit, $period);
-        $delays = [];
-        for ($cost = 1; $cost <= $capacity; ++$cost) {
-            $ticks = 0;
-            $future = $credit;
-            while ($future < $cost * $period) {
-                $future = min($maximum, $future + $rate);
-                ++$ticks;
-            }
-            $delays[$cost] = $ticks;
+    // Explore the finite state graph from a full bucket using one refill
+    // tick and every affordable integer debit as the only transitions.
+    // In particular, do not assume that every scaled credit is reachable.
+    $queue = [$maximum];
+    $seen = [$maximum => true];
+    $observe = static function (int $credit) use ($period, $maximum, $rate): array {
+        $ticks = 0;
+        $future = $credit;
+        while ($future < $maximum) {
+            $future = min($maximum, $future + $rate);
+            ++$ticks;
         }
-        $reset = $delays[$capacity];
-        $horizon = max($horizon, $reset);
+        return [intdiv($credit, $period), $ticks];
+    };
+
+    for ($i = 0; $i < count($queue); ++$i) {
+        $credit = $queue[$i];
+        [$remaining, $reset] = $observe($credit);
         $possibleSnapshots["$remaining:$reset"] = true;
+        $horizon = max($horizon, $reset);
+        $next = [min($maximum, $credit + $rate)];
         for ($cost = 1; $cost <= $capacity; ++$cost) {
-            if ($credit + $cost * $period <= $maximum) {
-                $possibleAccepted["$cost:$remaining:$reset"] = true;
+            $debit = $cost * $period;
+            if ($credit >= $debit) {
+                $after = $credit - $debit;
+                [$afterRemaining, $afterReset] = $observe($after);
+                $possibleAccepted["$cost:$afterRemaining:$afterReset"] = true;
+                $next[] = $after;
+            } else {
+                $ticks = 0;
+                $future = $credit;
+                while ($future < $debit) {
+                    $future = min($maximum, $future + $rate);
+                    ++$ticks;
+                }
+                $possibleDenied["$cost:$remaining:$reset:$ticks"] = true;
             }
-            if ($delays[$cost] > 0) {
-                $possibleDenied["$cost:$remaining:$reset:{$delays[$cost]}"] = true;
+        }
+        foreach ($next as $candidate) {
+            if (!isset($seen[$candidate])) {
+                $seen[$candidate] = true;
+                $queue[] = $candidate;
             }
         }
     }
@@ -449,7 +467,17 @@ test('continuous snapshots and retry bounds match an exhaustive small-credit ora
             }
         }
     }
-})->with([[false,5,2], [true,5,2], [false,2,7], [true,2,7]]);
+})->with([
+    [false, 3, 5, 2], [true, 3, 5, 2],
+    [false, 3, 2, 7], [true, 3, 2, 7],
+    [false, 4, 6, 4], [true, 4, 6, 4], // Non-coprime refill and period.
+    [false, 1, 7, 3], [true, 1, 7, 3], // Capacity one.
+    [false, 5, 1, 2], [true, 5, 1, 2], // Single scaled unit.
+    [false, 3, 5, 14], [true, 3, 5, 14], // Nearly full refill in one tick.
+    [false, 3, 5, 15], [true, 3, 5, 15], // Full refill in one tick.
+    [false, 3, 5, 16], [true, 3, 5, 16], // Refill saturates capacity.
+    [false, 2, 5, 1], [true, 2, 5, 1], // Smallest refill rate.
+]);
 
 test('continuous wire debt products remain exact at the binary64 policy ceiling', function (): void {
     $m = 4503599627370495;
