@@ -114,3 +114,48 @@ test('unambiguous DNS labels containing digits and a trailing root dot still mat
         expect(TlsCertificateIdentity::matchesDer($der,$name))->toBeTrue();
     }
 });
+
+
+test('typed SAN checks agree on exported real OpenSSL certificates independently of the TLS handshake', function (): void {
+    $directory = getenv('REDIS_TLS_FIXTURES');
+    if ($directory === false || $directory === '') {
+        test()->markTestSkipped('Requires generated certificate fixtures.');
+    }
+    foreach ([
+        ['server', 'localhost', true],
+        ['server', 'LOCALHOST', true],
+        ['server', '127.0.0.1', false],
+        ['ipv6', '::1', true],
+        ['ipv6', '0:0:0:0:0:0:0:1', true],
+        ['ipv6', '::2', false],
+        ['ipv4', '127.0.0.1', true],
+        ['ipv4', 'different.invalid', false],
+        ['cn-ipv4', '127.0.0.1', false],
+        ['wrong-ipv4-san', '127.0.0.1', false],
+        ['wrong-ipv4-san', '127.0.0.2', true],
+        ['cn-ipv6', '::1', false],
+        ['wrong-ipv6-san', '::1', false],
+        ['cn-dns', 'localhost', false],
+        ['wrong-dns-san', 'localhost', false],
+        ['wrong-dns-san', 'wrong.invalid', true],
+        ['wildcard', 'a.cache.example', true],
+        ['wildcard', 'A.CACHE.EXAMPLE.', true],
+        ['wildcard', 'cache.example', false],
+        ['wildcard', 'a.b.cache.example', false],
+        ['mixed', 'redis.example', true],
+        ['mixed', '127.0.0.1', true],
+        ['mixed', '::1', true],
+        ['mixed', '::ffff:127.0.0.1', false],
+        ['mixed', '127.1', false],
+    ] as [$file, $identity, $expected]) {
+        $pem = file_get_contents($directory . '/' . $file . '.crt');
+        if ($pem === false) {
+            throw new RuntimeException('Missing certificate fixture: ' . $file);
+        }
+        $certificate = openssl_x509_read($pem);
+        if ($certificate === false) {
+            throw new RuntimeException('Invalid certificate fixture: ' . $file);
+        }
+        expect(TlsCertificateIdentity::matches($certificate, $identity))->toBe($expected);
+    }
+});
