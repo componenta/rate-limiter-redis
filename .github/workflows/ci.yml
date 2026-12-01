@@ -124,10 +124,23 @@ jobs:
       - run: composer install --no-interaction --prefer-dist
       - run: composer test:coverage
       - run: composer bench
+      - run: composer stress
 
   tls:
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:8.4
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     env:
+      REDIS_ENDPOINT: '127.0.0.1:6379'
+      REDIS_ATOMIC: '1'
+      REDIS_TEST_ADMIN: '1'
       REDIS_TLS_ENDPOINT: 'localhost:7200'
     steps:
       - uses: actions/checkout@v4
@@ -136,6 +149,7 @@ jobs:
           php-version: '8.4'
           tools: composer:v2
           extensions: openssl
+          coverage: pcov
       - name: Generate ephemeral certificates and start mutual TLS Redis
         run: |
           set -euo pipefail
@@ -165,7 +179,7 @@ jobs:
           docker exec rl-tls redis-cli --tls --cacert /certs/ca.crt --cert /certs/client.crt --key /certs/client.key -h localhost -p 7200 ping | grep -q PONG
       - run: composer config repositories.rate-limiter vcs https://github.com/componenta/rate-limiter.git
       - run: composer install --no-interaction --prefer-dist
-      - run: composer test -- --filter=TlsTest
+      - run: composer test:coverage
       - if: always()
         run: docker rm -f rl-tls || true
 

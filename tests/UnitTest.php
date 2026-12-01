@@ -194,3 +194,38 @@ test('invalid transport arguments do not open a connection', function (): void {
         expect(fn()=> $executor->execute('return {}',$keys,$args,true))->toThrow(InvalidArgumentException::class);
     }
 });
+
+
+test('wire recovery delays cannot exceed the algorithm horizon', function (object $policy,int $horizon):void {
+    $executor=new RecordingExecutor();
+    $backend=new RedisBackend($executor);
+    $key=BucketKey::from('api','horizon');
+    $executor->reply=['ok','1','0','0',(string)($horizon+1)];
+    expect(fn()=> $backend->consume($key,$policy,1))->toThrow(IndeterminateOperationException::class);
+    $executor->reply=['ok','0',(string)($horizon+1)];
+    expect(fn()=> $backend->inspect($key,$policy))->toThrow(BackendFailureException::class);
+    $executor->reply=['ok','0',(string)$horizon];
+    expect($backend->inspect($key,$policy)->resetAfterMilliseconds)->toBe($horizon);
+})->with([
+    [new FixedWindowPolicy(3,1000),1000],
+    [new SlidingWindowLogPolicy(3,1000),1000],
+    [new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(3,1000),2000],
+    [new \Componenta\RateLimiter\Policy\TokenBucketPolicy(3,2,1001),1502],
+    [new \Componenta\RateLimiter\Policy\GcraPolicy(3,2,1001),1502],
+]);
+
+test('wire fixed-window denial cannot advertise retry earlier than its reset', function ():void {
+    $executor=new RecordingExecutor();
+    $executor->reply=['ok','0','999','0','1000'];
+    $backend=new RedisBackend($executor);
+    expect(fn()=> $backend->consume(BucketKey::from('api','fixed'),new FixedWindowPolicy(3,1000),1))
+        ->toThrow(IndeterminateOperationException::class);
+});
+
+test('wire accepted log cannot have a shorter recovery delay than its window', function ():void {
+    $executor=new RecordingExecutor();
+    $executor->reply=['ok','1','0','2','999'];
+    $backend=new RedisBackend($executor);
+    expect(fn()=> $backend->consume(BucketKey::from('api','log'),new SlidingWindowLogPolicy(3,1000),1))
+        ->toThrow(IndeterminateOperationException::class);
+});

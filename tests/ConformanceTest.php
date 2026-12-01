@@ -375,3 +375,65 @@ test('curated Lua mutants are rejected by deterministic reference traces', funct
     ['batch','maxRetry=math.max(maxRetry,next.retry)','maxRetry=next.retry == 0 and maxRetry or math.min(maxRetry == 0 and next.retry or maxRetry,next.retry)'],
     ['batch','latest=math.max(latest,expiry)','latest=latest==0 and expiry or math.min(latest,expiry)'],
 ]);
+
+
+test('aggregate read budget failure preserves all existing live records', function ():void {
+    if (getenv('REDIS_ATOMIC')!=='1') {
+        test()->markTestSkipped('Requires Redis 8.4+.');
+    }
+    $endpoint=getenv('REDIS_ENDPOINT');
+    if ($endpoint===false || $endpoint==='') {
+        test()->markTestSkipped('Requires real Redis.');
+    }
+    $clock=new TestClock();
+    $clock->ms=(int)(microtime(true)*1000)+600000;
+    $executor=new ControlledRedisClock(new RedisSocketExecutor($endpoint),$clock);
+    $space=new RedisKeyspace('read-budget:' . bin2hex(random_bytes(8)),'budget');
+    $backend=new RedisAtomicBackend($executor,$space,new RedisBackendOptions(maxRecordBytes:512,maxBatchBytes:512));
+    $charges=[];
+    for ($i=0;$i<6;++$i) {
+        $charges[]=RateLimitCharge::from('budget',(string)$i,new FixedWindowPolicy(2,10000));
+    }
+    try {
+        foreach ($charges as $charge) {
+            expect($backend->consume($charge->key,$charge->policy,1)->accepted)->toBeTrue();
+        }
+        expect(fn()=> $backend->consumeMany(new RateLimitBatch(...$charges)))->toThrow(\Componenta\RateLimiter\Exception\BackendCapacityException::class);
+        foreach ($charges as $charge) {
+            expect($backend->inspect($charge->key,$charge->policy)->remaining)->toBe(1);
+        }
+    } finally {
+        foreach ($charges as $charge) {
+            $backend->reset($charge->key,$charge->policy);
+        }
+    }
+});
+
+test('largest supported batch returns all 128 snapshots and preserves quota on denial', function ():void {
+    if (getenv('REDIS_ATOMIC')!=='1') {
+        test()->markTestSkipped('Requires Redis 8.4+.');
+    }
+    [$backend,$clock]=controlledFixture();
+    $charges=[];
+    for ($i=0;$i<128;++$i) {
+        $charges[]=RateLimitCharge::from('maximum-batch',(string)$i,new FixedWindowPolicy($i===127?1:3,10000));
+    }
+    $batch=new RateLimitBatch(...$charges);
+    try {
+        $result=$backend->consumeMany($batch);
+        expect($result->accepted)->toBeTrue()->and(count($result->snapshots))->toBe(128);
+        foreach ($result->snapshots as $i=>$snapshot) {
+            expect($snapshot->remaining)->toBe($i===127?0:2);
+        }
+        $denied=$backend->consumeMany($batch);
+        expect($denied->accepted)->toBeFalse()->and($denied->retryAfterMilliseconds)->toBe(10000);
+        foreach ($charges as $i=>$charge) {
+            expect($denied->snapshots[$i]->remaining)->toBe($i===127?0:2);
+            expect($backend->inspect($charge->key,$charge->policy)->remaining)->toBe($i===127?0:2);
+        }
+    } finally {
+        foreach ($charges as $charge) {
+            $backend->reset($charge->key,$charge->policy);
+        }
+    }
+});

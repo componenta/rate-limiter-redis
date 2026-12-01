@@ -37,7 +37,7 @@ function readCommand($connection): array
 }
 
 /** Start a scripted fake Redis peer to exercise the exact production socket path. */
-function fakeRedis(callable $server, callable $client): void
+function fakeRedis(callable $server, callable $client, float $timeout = 1.0): void
 {
     if (!function_exists('pcntl_fork')) {
         test()->markTestSkipped('Requires pcntl.');
@@ -72,7 +72,7 @@ function fakeRedis(callable $server, callable $client): void
     }
     fclose($listener);
     try {
-        $client(new RedisSocketExecutor($endpoint, commandTimeout: 1.0));
+        $client(new RedisSocketExecutor($endpoint, commandTimeout: $timeout));
     } finally {
         pcntl_waitpid($pid,$status);
         if (!pcntl_wifexited($status) || pcntl_wexitstatus($status) !== 0) {
@@ -461,3 +461,23 @@ test('lost acknowledgement of a real atomic batch or reset is not replayed', fun
         $backend->reset($b->key,$b->policy);
     }
 })->with(['batch','reset']);
+
+
+test('incomplete response must respect the command deadline and close the connection without replay', function ():void {
+    fakeRedis(static function($connection,$listener):void {
+        readCommand($connection);
+        fwrite($connection,"*1\r\n$2\r\no"); // never finish the reply
+        // The client must close its timed-out stream. The fixture never closes
+        // first, so success cannot be caused by an immediate EOF.
+        $read=[$connection,$listener];
+        $write=$except=null;
+        if (stream_select($read,$write,$except,2)!==1 || $read[0]!==$connection) {
+            throw new RuntimeException('Client did not close the timed-out connection.');
+        }
+        if (fread($connection,1)!=='' || !feof($connection)) {
+            throw new RuntimeException('Client sent another command on a timed-out stream.');
+        }
+    },static function(RedisSocketExecutor $executor):void {
+        expect(fn()=> $executor->execute('return {}',['key'],[],true))->toThrow(IndeterminateOperationException::class);
+    },0.15);
+});

@@ -27,7 +27,8 @@
         "analyse": "phpstan analyse --no-progress",
         "test:coverage": "pest --coverage",
         "bench": "@php benchmarks/run.php",
-        "test:mutation": "pest --mutate --everything"
+        "test:mutation": "pest --mutate --everything",
+        "stress": "@php benchmarks/stress.php"
     },
     "config": {
         "sort-packages": true,

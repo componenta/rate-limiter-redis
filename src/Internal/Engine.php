@@ -39,17 +39,25 @@ final class Engine
             $retry = self::integer($response[2]);
             $snapshots = [];
             $maxDeniedReset = 0;
+            $minRetry = 0;
             foreach ($charges as $i => $charge) {
-                $snapshot = new RateLimitSnapshot($charge->policy->capacity, self::integer($response[3 + $i * 2]), self::integer($response[4 + $i * 2]));
+                $snapshot = self::snapshot($charge, $response[3 + $i * 2], $response[4 + $i * 2]);
                 if ($accepted && $snapshot->remaining > $snapshot->limit - $charge->cost) {
                     throw new \UnexpectedValueException('Impossible accepted quota.');
                 }
+                if ($accepted && $charge->policy instanceof SlidingWindowLogPolicy
+                    && $snapshot->resetAfterMilliseconds !== $charge->policy->windowMilliseconds) {
+                    throw new \UnexpectedValueException('Impossible accepted log recovery delay.');
+                }
                 if (!$accepted && $snapshot->remaining < $charge->cost) {
                     $maxDeniedReset = max($maxDeniedReset, $snapshot->resetAfterMilliseconds);
+                    if ($charge->policy instanceof FixedWindowPolicy) {
+                        $minRetry = max($minRetry, $snapshot->resetAfterMilliseconds);
+                    }
                 }
                 $snapshots[] = $snapshot;
             }
-            if (!$accepted && ($maxDeniedReset === 0 || $retry > $maxDeniedReset)) {
+            if (!$accepted && ($maxDeniedReset === 0 || $retry > $maxDeniedReset || $retry < $minRetry)) {
                 throw new \UnexpectedValueException('Impossible denied quota.');
             }
             return new CompositeRateLimitResult($accepted, $snapshots, $retry);
@@ -65,7 +73,7 @@ final class Engine
             if (count($response) !== 3 || $response[0] !== 'ok') {
                 throw new \UnexpectedValueException('Invalid inspect response.');
             }
-            return new RateLimitSnapshot($charge->policy->capacity, self::integer($response[1]), self::integer($response[2]));
+            return self::snapshot($charge, $response[1], $response[2]);
         } catch (\Throwable $e) {
             throw new BackendFailureException('Invalid Redis inspection response.', 0, $e);
         }
@@ -76,6 +84,28 @@ final class Engine
         if ($this->run('reset', [$charge]) !== ['ok']) {
             throw new IndeterminateOperationException('Invalid Redis reset response.');
         }
+    }
+
+    private static function horizon(RateLimitCharge $charge): int
+    {
+        $policy = $charge->policy;
+        if ($policy instanceof TokenBucketPolicy || $policy instanceof GcraPolicy) {
+            $credits = $policy->capacity * $policy->refillPeriodMilliseconds;
+            $rate = $policy->refillTokens;
+            return intdiv($credits, $rate) + (int) ($credits % $rate !== 0);
+        }
+        return $policy instanceof SlidingWindowCounterPolicy
+            ? 2 * $policy->windowMilliseconds
+            : $policy->windowMilliseconds;
+    }
+
+    private static function snapshot(RateLimitCharge $charge, mixed $remaining, mixed $reset): RateLimitSnapshot
+    {
+        $snapshot = new RateLimitSnapshot($charge->policy->capacity, self::integer($remaining), self::integer($reset));
+        if ($snapshot->resetAfterMilliseconds > self::horizon($charge)) {
+            throw new \UnexpectedValueException('Recovery delay exceeds policy horizon.');
+        }
+        return $snapshot;
     }
 
     private static function integer(mixed $value): int
@@ -118,14 +148,12 @@ final class Engine
             if ($policy instanceof TokenBucketPolicy || $policy instanceof GcraPolicy) {
                 $p = $policy->refillTokens;
                 $q = $policy->refillPeriodMilliseconds;
-                $credits = $policy->capacity * $q;
-                $horizon = intdiv($credits, $p) + (int) ($credits % $p !== 0);
+
             } else {
                 $p = $policy->windowMilliseconds;
                 $q = 0;
-                $horizon = $algorithm === 'counter' ? 2 * $p : $p;
             }
-            if ($horizon > $this->options->maxRecoveryHorizonMilliseconds) {
+            if (self::horizon($charge) > $this->options->maxRecoveryHorizonMilliseconds) {
                 throw new UnsupportedPolicyException('Policy recovery horizon exceeds backend bound.');
             }
             $keys[] = $this->keyspace->key($charge->key);
