@@ -5,6 +5,8 @@ declare(strict_types=1);
 use Componenta\RateLimiter\{BucketKey, RateLimitBatch, RateLimitCharge};
 use Componenta\RateLimiter\Policy\{FixedWindowPolicy, GcraPolicy, SlidingWindowCounterPolicy, SlidingWindowLogPolicy, TokenBucketPolicy};
 
+require_once __DIR__ . '/Support/ControlledRedisClock.php';
+
 /**
  * Deliberately slow test oracle using accepted-event histories. It does not
  * call the local backend, reuse its transition formulas, or consult Redis.
