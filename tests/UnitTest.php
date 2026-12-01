@@ -486,3 +486,53 @@ test('mixed denied batches combine possible retry intervals instead of whole-res
     $executor->reply = ['ok','0','2','1','2','2','3'];
     expect($backend->consumeMany($batch)->retryAfterMilliseconds)->toBe(2);
 });
+
+
+/** Independent bit-at-a-time reference, deliberately not the bytewise implementation. */
+function referenceRedisClusterSlot(string $key): int
+{
+    $open = strpos($key, '{');
+    if ($open !== false) {
+        $close = strpos($key, '}', $open + 1);
+        if ($close !== false && $close > $open + 1) {
+            $key = substr($key, $open + 1, $close - $open - 1);
+        }
+    }
+    $crc = 0;
+    for ($i = 0; $i < strlen($key); ++$i) {
+        $crc ^= ord($key[$i]) << 8;
+        for ($bit = 0; $bit < 8; ++$bit) {
+            $crc = (($crc << 1) ^ (($crc & 0x8000) !== 0 ? 0x1021 : 0)) & 0xffff;
+        }
+    }
+    return $crc % 16384;
+}
+
+test('bytewise slot calculation matches the polynomial reference for every two-byte key and binary hash tags', function (): void {
+    // Includes every two-byte value, including embedded NUL and non-UTF8.
+    for ($i = 0; $i < 65536; ++$i) {
+        $key = pack('n', $i);
+        if (ClusterSlot::of($key) !== referenceRedisClusterSlot($key)) {
+            throw new RuntimeException('Slot mismatch for key ' . bin2hex($key));
+        }
+    }
+
+    $keys = ['', '{', '}', '{}', '{}{later}', '{tag}{second}', '{{tag}}',
+        'prefix{tag', 'prefix}suffix{tag}', "prefix{\0\xff}suffix", "prefix\0\xff",
+        '{x}{', '{x}{y}', 'x{{}y}z'];
+    $random = new Random\Randomizer(new Random\Engine\Mt19937(617786));
+    for ($i = 0; $i < 1024; ++$i) {
+        $binary = $random->getBytes($random->getInt(1, 512));
+        $keys[] = match ($i % 3) {
+            0 => $binary,
+            1 => 'prefix{' . $binary . '}suffix',
+            2 => '{}{' . $binary . '}',
+        };
+    }
+    foreach ($keys as $key) {
+        expect(ClusterSlot::of($key))->toBe(referenceRedisClusterSlot($key));
+    }
+    // Redis hashes the whole key when the first brace pair is empty.
+    expect(ClusterSlot::of('{}{later}'))->toBe(referenceRedisClusterSlot('{}{later}'));
+    expect(ClusterSlot::of('{x}{y}'))->toBe(ClusterSlot::of('x'));
+});

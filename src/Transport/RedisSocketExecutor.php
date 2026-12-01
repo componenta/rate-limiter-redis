@@ -138,10 +138,11 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
         if ($keys === [] || count($keys) > 128 || count($arguments) > 1024) {
             throw new \InvalidArgumentException('Invalid Redis script arguments.');
         }
-        $slot = ClusterSlot::of($keys[0]);
+        $slot = 0;
         if ($this->cluster) {
-            foreach ($keys as $key) {
-                if (ClusterSlot::of($key) !== $slot) {
+            $slot = ClusterSlot::of($keys[0]);
+            for ($i = 1, $count = count($keys); $i < $count; ++$i) {
+                if (ClusterSlot::of($keys[$i]) !== $slot) {
                     throw new UnsupportedPolicyException('Atomic Redis Cluster operation requires a single hash slot.');
                 }
             }

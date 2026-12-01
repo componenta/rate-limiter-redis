@@ -122,3 +122,32 @@ test('resharding uses ASK without caching a temporary owner and rejects split ba
         $backend->reset($b->key,$policy);
     }
 });
+
+
+test('cluster slot calculation agrees with the actual Redis server for binary and malformed hash tags', function (): void {
+    $configured = getenv('REDIS_CLUSTER_NODES');
+    if ($configured === false || $configured === '') {
+        test()->markTestSkipped('Requires a real Redis Cluster.');
+    }
+    $node = explode(',', $configured)[0];
+    $connection = new \Componenta\RateLimiter\Redis\Internal\RespConnection('tcp://' . $node, 1.0, 2.0);
+    $keys = ['', '{', '}', '{}', '{}{later}', '{tag}{second}', '{{tag}}',
+        'prefix{tag', 'prefix}suffix{tag}', "prefix{\0\xff}suffix", "prefix\0\xff",
+        '{x}{', '{x}{y}', 'x{{}y}z', '123456789'];
+    $random = new Random\Randomizer(new Random\Engine\Mt19937(617787));
+    for ($i = 0; $i < 192; ++$i) {
+        $raw = $random->getBytes($random->getInt(1, 512));
+        $keys[] = match ($i % 3) {
+            0 => $raw,
+            1 => 'prefix{' . $raw . '}suffix',
+            2 => '{}{' . $raw . '}',
+        };
+    }
+    try {
+        foreach ($keys as $key) {
+            expect(ClusterSlot::of($key))->toBe($connection->request(['CLUSTER', 'KEYSLOT', $key]));
+        }
+    } finally {
+        $connection->close();
+    }
+});
