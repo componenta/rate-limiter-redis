@@ -113,6 +113,42 @@ test('retained state rejects clock regression without changing accepted quota', 
     $backend->reset($key,$policy);
 });
 
+test('Redis clock regression protection is relative to the last retained debit rather than read-only observations', function (): void {
+    [$redis, $clock] = controlledFixture();
+    $memory = new InMemoryBackend($clock, 10, 1024);
+    $key = BucketKey::from('clock', 'observations');
+    $policy = new TokenBucketPolicy(5, 1, 1000);
+    $start = $clock->ms;
+    expect($redis->consume($key, $policy, 5)->accepted)->toBeTrue();
+    expect($memory->consume($key, $policy, 5)->accepted)->toBeTrue();
+
+    $clock->ms = $start + 1500;
+    foreach ([$redis, $memory] as $backend) {
+        $snapshot = $backend->inspect($key, $policy);
+        expect([$snapshot->remaining, $snapshot->resetAfterMilliseconds])->toBe([1, 3500]);
+        $denied = $backend->consume($key, $policy, 2);
+        expect($denied->accepted)->toBeFalse()
+            ->and($denied->retryAfterMilliseconds)->toBe(500);
+    }
+
+    // Neither inspection nor denial persists a new Redis timestamp.
+    $clock->ms = $start + 500;
+    expect(fn () => $memory->inspect($key, $policy))->toThrow(\Componenta\RateLimiter\Exception\ClockRegressionException::class);
+    $snapshot = $redis->inspect($key, $policy);
+    expect([$snapshot->remaining, $snapshot->resetAfterMilliseconds])->toBe([0, 4500]);
+    $denied = $redis->consume($key, $policy, 2);
+    expect($denied->accepted)->toBeFalse()
+        ->and($denied->retryAfterMilliseconds)->toBe(1500);
+
+    // Regressing before the last accepted timestamp still fails closed.
+    $clock->ms = $start - 1;
+    expect(fn () => $redis->inspect($key, $policy))->toThrow(\Componenta\RateLimiter\Exception\ClockRegressionException::class);
+    expect(fn () => $redis->consume($key, $policy, 1))->toThrow(\Componenta\RateLimiter\Exception\ClockRegressionException::class);
+    $clock->ms = $start + 5000;
+    expect($redis->inspect($key, $policy)->remaining)->toBe(5);
+    $redis->reset($key, $policy);
+});
+
 test('sliding log coalesces weighted costs and prunes the exact half-open boundary', function (): void {
     [$backend,$clock]=controlledFixture();
     $key=BucketKey::from('log','weighted-boundary');
