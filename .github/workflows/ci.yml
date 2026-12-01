@@ -124,7 +124,10 @@ jobs:
       - run: composer install --no-interaction --prefer-dist
       - run: composer test:coverage
       - run: composer bench
+      - run: composer bench:large-log
       - run: composer stress
+        env:
+          STRESS_ROUNDS: '30'
 
   tls:
     runs-on: ubuntu-latest

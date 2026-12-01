@@ -481,3 +481,56 @@ test('incomplete response must respect the command deadline and close the connec
         expect(fn()=> $executor->execute('return {}',['key'],[],true))->toThrow(IndeterminateOperationException::class);
     },0.15);
 });
+
+
+test('cluster bootstrap failure is not replayed and the next operation uses the alternate seed', function (): void {
+    $script = 'return {"ok"}';
+    $command = ['EVALSHA', sha1($script), '1', '{key}:a'];
+    fakeRedisPair(static function ($listeners, $nodes) use ($command): void {
+        $seed = acceptClusterPeer($listeners[0]);
+        requireRedisCommand($seed, $command);
+        fwrite($seed, "-READONLY Former primary is read-only\r\n");
+        fclose($seed);
+
+        $alternate = acceptClusterPeer($listeners[1]);
+        requireRedisCommand($alternate, $command);
+        fwrite($alternate, "*1\r\n$2\r\nok\r\n");
+        fclose($alternate);
+
+        // close() resets the bootstrap preference.
+        $seed = acceptClusterPeer($listeners[0]);
+        requireRedisCommand($seed, $command);
+        fwrite($seed, "*1\r\n$2\r\nok\r\n");
+        fclose($seed);
+    }, static function ($nodes) use ($script): void {
+        $executor = new RedisSocketExecutor($nodes[0], cluster: true, clusterNodes: $nodes);
+        expect(fn () => $executor->execute($script, ['{key}:a'], [], true))->toThrow(BackendFailureException::class);
+        expect($executor->execute($script, ['{key}:a'], [], true))->toBe(['ok']);
+        $executor->close();
+        expect($executor->execute($script, ['{key}:a'], [], true))->toBe(['ok']);
+    });
+});
+
+test('failed ASKING never submits the mutating script to the temporary owner', function (): void {
+    $script = 'return {"ok"}';
+    $command = ['EVALSHA', sha1($script), '1', '{key}:a'];
+    $slot = \Componenta\RateLimiter\Redis\Internal\ClusterSlot::of('{key}:a');
+    fakeRedisPair(static function ($listeners, $nodes) use ($command, $slot): void {
+        $seed = acceptClusterPeer($listeners[0]);
+        requireRedisCommand($seed, $command);
+        fwrite($seed, "-ASK {$slot} {$nodes[1]}\r\n");
+
+        $temporary = acceptClusterPeer($listeners[1]);
+        requireRedisCommand($temporary, ['ASKING']);
+        fwrite($temporary, "-ERR ASKING refused\r\n");
+        stream_set_timeout($temporary, 2);
+        if (fread($temporary, 1) !== '' || !feof($temporary)) {
+            throw new RuntimeException('Failed ASKING did not close the temporary connection.');
+        }
+        fclose($temporary);
+        fclose($seed);
+    }, static function ($nodes) use ($script): void {
+        $executor = new RedisSocketExecutor($nodes[0], cluster: true, clusterNodes: $nodes);
+        expect(fn () => $executor->execute($script, ['{key}:a'], [], true))->toThrow(BackendFailureException::class);
+    });
+});
