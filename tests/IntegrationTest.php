@@ -67,3 +67,27 @@ test('real Redis MSETEX batch is all or nothing and interoperates with single op
         $backend->reset($second->key,$second->policy);
     }
 });
+
+
+test('old Redis rejects multi-key capability even when a bucket denies', function (): void {
+    $executor = integrationExecutor();
+    if (getenv('REDIS_ATOMIC') === '1') {
+        test()->markTestSkipped('Requires Redis below 8.4.');
+    }
+    $space = new RedisKeyspace('unsupported:' . bin2hex(random_bytes(8)));
+    $backend = new RedisAtomicBackend($executor,$space);
+    $a=RateLimitCharge::from('api','a',new FixedWindowPolicy(1,60000));
+    $b=RateLimitCharge::from('api','b',new FixedWindowPolicy(1,60000));
+    try {
+        expect(fn () => $backend->consumeMany(new RateLimitBatch($a,$b)))
+            ->toThrow(\Componenta\RateLimiter\Exception\UnsupportedPolicyException::class);
+        expect($backend->inspect($a->key,$a->policy)->remaining)->toBe(1);
+        expect($backend->consume($a->key,$a->policy,1)->accepted)->toBeTrue();
+        expect(fn () => $backend->consumeMany(new RateLimitBatch($a,$b)))
+            ->toThrow(\Componenta\RateLimiter\Exception\UnsupportedPolicyException::class);
+        expect($backend->inspect($b->key,$b->policy)->remaining)->toBe(1);
+    } finally {
+        $backend->reset($a->key,$a->policy);
+        $backend->reset($b->key,$b->policy);
+    }
+});

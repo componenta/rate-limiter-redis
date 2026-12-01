@@ -1,3 +1,4 @@
+#!lua
 -- One trusted entry point. All reads and planning precede the sole write.
 -- KEYS: ordered bucket keys. ARGV: operation, bounds, six strings per bucket.
 local M = 4503599627370495
@@ -51,6 +52,12 @@ if not positive(maxLog) or maxLog > 8192 or not positive(maxRecord) or maxRecord
     or (op ~= "consume" and op ~= "inspect" and op ~= "reset")
     or (op ~= "consume" and #KEYS ~= 1) then return err("unsupported") end
 
+-- Check capability on the executing node before any quota decision, including
+-- normal denials. Explicit script flags forbid read-only replicas.
+if redis.REDIS_VERSION_NUM < 0x070000 or (#KEYS > 1 and redis.REDIS_VERSION_NUM < 0x080400) then
+    return err("unsupported")
+end
+
 local time = redis.call("TIME")
 local seconds, micros = number(time[1]), tonumber(time[2])
 if seconds == nil or not micros or micros < 0 or micros >= 1000000
@@ -67,7 +74,7 @@ end
 local function decode(raw)
     local v = {}
     for field in string.gmatch(raw .. "|", "([^|]*)|") do
-        if field == "" or #v >= 8 + 2 * maxLog + 3 then return nil, "state" end
+        if field == "" or #field > 64 or #v >= 8 + 2 * maxLog + 3 then return nil, "state" end
         v[#v+1] = field
     end
     if #v < 9 or v[1] ~= "1" then return nil, "state" end
@@ -159,26 +166,21 @@ local function plan(p,s,k)
             retry=0
         else retry=reset end
     elseif p.a=="log" then
-        local entries,sum={},0
-        if s then
-            for _,e in ipairs(s.entries) do
-                if now-e[1]<w then entries[#entries+1]={e[1],e[2]}; sum=sum+e[2] end
-            end
-        end
+        local entries=s and s.entries or {}
+        local first,sum=1,0
+        while first<=#entries and now-entries[first][1]>=w do first=first+1 end
+        for i=first,#entries do sum=sum+entries[i][2] end
         rem=c-sum
-        reset=#entries==0 and 0 or entries[#entries][1]+w-now
+        reset=first>#entries and 0 or entries[#entries][1]+w-now
         if k<=rem then
-            local tail=entries[#entries]
-            if tail and tail[1]==now then tail[2]=tail[2]+k
-            else entries[#entries+1]={now,k} end
-            payload={}
-            for _,e in ipairs(entries) do
-                payload[#payload+1]=e[1]; payload[#payload+1]=e[2]
-            end
+            -- Do not copy a journal for inspect or a speculative batch member.
+            -- Materialize the accepted payload only after every member accepts.
             after,afterReset,retry=rem-k,w,0
+            payload={entries=entries,first=first,cost=k}
         else
             local needed=k-rem
-            for _,e in ipairs(entries) do
+            for i=first,#entries do
+                local e=entries[i]
                 if needed<=e[2] then retry=e[1]+w-now; break end
                 needed=needed-e[2]
             end
@@ -236,6 +238,23 @@ for i,key in ipairs(KEYS) do
     requests[i]={p=p,k=k}
 end
 
+local function acceptedLogPayload(plan)
+    local log=plan.payload
+    local entries,first,k=log.entries,log.first,log.cost
+    local result={}
+    local last=#entries
+    local merged=last>=first and entries[last][1]==now
+    for i=first,last do
+        result[#result+1]=entries[i][1]
+        result[#result+1]=entries[i][2]+((merged and i==last) and k or 0)
+    end
+    if not merged then
+        result[#result+1]=now
+        result[#result+1]=k
+    end
+    return result
+end
+
 local plans,totalRead,maxRetry = {},0,0
 for i,key in ipairs(KEYS) do
     local p,k=requests[i].p,requests[i].k
@@ -264,9 +283,10 @@ local writes,totalWrite,latest = {},0,0
 for i,p in ipairs(plans) do
     if accepted then
         local expiry=now+p.afterReset
-        local encoded=encode(p.p,p.payload,expiry)
+        local payload=p.p.a=="log" and acceptedLogPayload(p) or p.payload
+        if p.p.a=="log" and #payload/2>maxLog then return err("capacity") end
+        local encoded=encode(p.p,payload,expiry)
         if #encoded>maxRecord or #encoded>maxBatch-totalWrite then return err("capacity") end
-        if p.p.a=="log" and #p.payload/2>maxLog then return err("capacity") end
         totalWrite=totalWrite+#encoded
         latest=math.max(latest,expiry)
         writes[#writes+1]=KEYS[i]; writes[#writes+1]=encoded

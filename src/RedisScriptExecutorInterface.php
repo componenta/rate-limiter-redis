@@ -6,7 +6,8 @@ namespace Componenta\RateLimiter\Redis;
 
 use Componenta\RateLimiter\Exception\{BackendFailureException, IndeterminateOperationException};
 
-/** Execute a trusted script on the primary; never replay an ambiguous write. */
+/** Execute a trusted backend script on the primary; never replay an ambiguous write.
+ * Scripts must not emit reserved top-level Redis error replies after any mutation. */
 interface RedisScriptExecutorInterface
 {
     /**

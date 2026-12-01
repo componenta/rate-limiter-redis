@@ -122,3 +122,85 @@ test('lost read response is not a possible quota debit', function (): void {
         expect(fn () => $executor->execute('return {"ok"}',['key'],[],false))->toThrow(BackendFailureException::class);
     });
 });
+
+
+test('confirmed server rejection is not an indeterminate mutation or retry', function (string $reply): void {
+    fakeRedis(static function ($connection, $listener) use ($reply): void {
+        readCommand($connection);
+        fwrite($connection, '-' . $reply . "\r\n");
+        stream_set_timeout($connection, 0, 100000);
+        if (fread($connection, 1) !== '' && !feof($connection)) {
+            throw new RuntimeException('Unexpected second command.');
+        }
+        $retry = @stream_socket_accept($listener, 0.1);
+        if ($retry !== false) {
+            fclose($retry);
+            throw new RuntimeException('Unexpected reconnect.');
+        }
+    }, static function (RedisSocketExecutor $executor): void {
+        expect(fn () => $executor->execute('return {"ok"}',['key'],[],true))->toThrow(BackendFailureException::class);
+    });
+})->with([
+    'READONLY Can not run script with write flag on readonly replica',
+    'TRYAGAIN Multiple keys request during rehashing of slot',
+    'CLUSTERDOWN The cluster is down',
+    'NOPERM this user has no permissions to run the evalsha command',
+]);
+
+test('inherited executor rejects operations after fork', function (): void {
+    if (!function_exists('pcntl_fork')) {
+        test()->markTestSkipped('Requires pcntl.');
+    }
+    $executor = new RedisSocketExecutor('127.0.0.1:1');
+    $pid = pcntl_fork();
+    if ($pid === -1) {
+        throw new RuntimeException('Cannot fork.');
+    }
+    if ($pid === 0) {
+        try {
+            $executor->execute('return {"ok"}',['key'],[],true);
+            exit(1);
+        } catch (BackendFailureException $e) {
+            exit($e->getMessage() === 'Create a new Redis executor after fork.' ? 0 : 2);
+        } catch (Throwable) {
+            exit(3);
+        }
+    }
+    pcntl_waitpid($pid,$status);
+    expect(pcntl_wifexited($status))->toBeTrue()->and(pcntl_wexitstatus($status))->toBe(0);
+});
+
+test('lost actual Redis commit acknowledgement is never replayed', function (): void {
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '') {
+        test()->markTestSkipped('Requires real Redis.');
+    }
+    $space = new \Componenta\RateLimiter\Redis\RedisKeyspace('lost-reply:' . bin2hex(random_bytes(8)));
+    $backend = new \Componenta\RateLimiter\Redis\RedisBackend(new RedisSocketExecutor($endpoint),$space);
+    $key = \Componenta\RateLimiter\BucketKey::from('api','lost-reply');
+    $policy = new \Componenta\RateLimiter\Policy\FixedWindowPolicy(3,60000);
+    // Warm the exact production script cache on the primary.
+    expect($backend->inspect($key,$policy)->remaining)->toBe(3);
+    try {
+        fakeRedis(static function ($connection,$listener) use ($endpoint): void {
+            $command = readCommand($connection);
+            $primary = new \Componenta\RateLimiter\Redis\Internal\RespConnection('tcp://' . $endpoint,1.0,1.0);
+            $reply = $primary->request($command);
+            if ($reply !== ['ok','1','0','2','60000']) {
+                throw new RuntimeException('Expected an actual committed Redis debit.');
+            }
+            fclose($connection); // The primary committed; caller never receives the response.
+            $retry = @stream_socket_accept($listener,0.2);
+            if ($retry !== false) {
+                fclose($retry);
+                throw new RuntimeException('Unexpected replay after actual commit.');
+            }
+        }, static function (RedisSocketExecutor $executor) use ($space,$key,$policy): void {
+            $proxied = new \Componenta\RateLimiter\Redis\RedisBackend($executor,$space);
+            expect(fn () => $proxied->consume($key,$policy,1))->toThrow(IndeterminateOperationException::class);
+        });
+        expect($backend->inspect($key,$policy)->remaining)->toBe(2);
+    } finally {
+        $backend->reset($key,$policy);
+    }
+});

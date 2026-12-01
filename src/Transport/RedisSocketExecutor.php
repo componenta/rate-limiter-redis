@@ -23,6 +23,7 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
     private array $slots = [];
     private bool $busy = false;
     private string $bootstrap;
+    private readonly int $pid;
 
     /** @param array<array-key, mixed> $clusterNodes Advertised host:port endpoints, including possible failover primaries. */
     public function __construct(
@@ -53,6 +54,11 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
             $this->allowed[$node] = true;
         }
         $this->bootstrap = $seed;
+        $pid = getmypid();
+        if ($pid === false) {
+            throw new \RuntimeException('Cannot determine Redis executor process identity.');
+        }
+        $this->pid = $pid;
     }
 
     private static function validNode(string $node): bool
@@ -70,6 +76,9 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
      */
     public function execute(string $script, array $keys, array $arguments, bool $mutating): array
     {
+        if (getmypid() !== $this->pid) {
+            throw new BackendFailureException('Create a new Redis executor after fork.');
+        }
         if ($this->busy) {
             throw new BackendFailureException('Redis executor is already executing an operation.');
         }
@@ -167,6 +176,16 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
                 if (str_starts_with($message, 'OOM ')) {
                     throw new BackendCapacityException('Redis memory capacity exhausted.');
                 }
+                // These complete top-level server rejections precede execution
+                // of our trusted script. Never retry them automatically.
+                $code = explode(' ', $message, 2)[0];
+                if (in_array($code, ['READONLY', 'MASTERDOWN', 'CLUSTERDOWN', 'TRYAGAIN',
+                    'LOADING', 'BUSY', 'NOREPLICAS', 'MISCONF', 'NOAUTH', 'NOPERM', 'DENIED'], true)) {
+                    if (in_array($code, ['READONLY', 'MASTERDOWN', 'CLUSTERDOWN', 'NOAUTH', 'DENIED'], true)) {
+                        $this->discard($node);
+                    }
+                    throw new BackendFailureException('Redis rejected the operation before execution.');
+                }
                 // Do not infer no-commit from an arbitrary script error.
             }
             $this->discard($node);
@@ -234,6 +253,9 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
 
     public function close(): void
     {
+        if (getmypid() !== $this->pid) {
+            throw new \LogicException('Cannot use an inherited Redis executor.');
+        }
         if ($this->busy) {
             throw new \LogicException('Cannot close an active Redis executor.');
         }
