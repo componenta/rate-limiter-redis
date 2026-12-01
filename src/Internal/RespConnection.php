@@ -38,7 +38,8 @@ final class RespConnection
         }
         $this->stream = $stream;
         if ($peerName !== null) {
-            $certificate = stream_context_get_options($stream)['ssl']['peer_certificate'] ?? null;
+            $sslOptions = stream_context_get_options($stream)['ssl'] ?? null;
+            $certificate = is_array($sslOptions) ? ($sslOptions['peer_certificate'] ?? null) : null;
             if (!$certificate instanceof \OpenSSLCertificate || !TlsCertificateIdentity::matches($certificate, $peerName)) {
                 $this->close();
                 throw new \RuntimeException('Redis certificate subject alternative name does not match the endpoint.');

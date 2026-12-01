@@ -21,6 +21,7 @@ final class TlsCertificateIdentity
     {
         $pem = '';
         if (!openssl_x509_export($certificate, $pem)
+            || !is_string($pem)
             || strlen($pem) > 2 * self::MAX_CERTIFICATE_BYTES
             || preg_match('/\A-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+\/=\r\n]+)-----END CERTIFICATE-----\r?\n?\z/', $pem, $parts) !== 1) {
             return false;
@@ -103,7 +104,7 @@ final class TlsCertificateIdentity
         $offset = 0;
         [, $names] = self::read($san, $offset, 0x30);
         self::end($san, $offset);
-        $ip = filter_var($host, FILTER_VALIDATE_IP) !== false ? inet_pton($host) : false;
+        $ip = inet_pton($host);
         $matched = false;
         $offset = 0;
         while ($offset < strlen($names)) {
