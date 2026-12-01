@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 use Componenta\RateLimiter\BucketKey;
-use Componenta\RateLimiter\Exception\InvalidStoredStateException;
+use Componenta\RateLimiter\Exception\{BackendCapacityException, InvalidStoredStateException};
 use Componenta\RateLimiter\Policy\FixedWindowPolicy;
 use Componenta\RateLimiter\Redis\{RedisBackend, RedisKeyspace};
 use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
@@ -195,18 +195,22 @@ test('oversized and binary-corrupt Redis records cannot be treated as unused quo
         // Generate the large input server-side. The production RESP parser
         // does not need to accept arbitrary large administrative replies.
         foreach ([
-            ['string.rep("x",65537)', []],
-            ['string.rep("x",65536)', []],
-            ['ARGV[1] .. "|" .. string.rep("9",60000)', [$valid]],
-            ['ARGV[1] .. string.char(0)', [$valid]],
-            ['ARGV[1] .. "|" .. string.rep("|",60000)', [$valid]],
-        ] as [$expression, $arguments]) {
+            // A value within the global ceiling but beyond the configured
+            // budget has not been decoded: capacity, not certified damage.
+            ['string.rep("x",65537)', [], BackendCapacityException::class],
+            ['string.rep("x",1048576)', [], BackendCapacityException::class],
+            ['string.rep("x",1048577)', [], InvalidStoredStateException::class],
+            ['string.rep("x",65536)', [], InvalidStoredStateException::class],
+            ['ARGV[1] .. "|" .. string.rep("9",60000)', [$valid], InvalidStoredStateException::class],
+            ['ARGV[1] .. string.char(0)', [$valid], InvalidStoredStateException::class],
+            ['ARGV[1] .. "|" .. string.rep("|",60000)', [$valid], InvalidStoredStateException::class],
+        ] as [$expression, $arguments, $exception]) {
             $script = 'local raw=' . $expression . '; redis.call("SET",KEYS[1],raw,"PX","60000"); return {"ok"}';
             expect($executor->execute($script, [$redisKey], $arguments, true))->toBe(['ok']);
             $before = $state();
-            expect(fn () => $backend->inspect($key, $policy))->toThrow(InvalidStoredStateException::class);
-            expect(fn () => $backend->consume($key, $policy, 1))->toThrow(InvalidStoredStateException::class);
-            expect(fn () => $backend->reset($key, $policy))->toThrow(InvalidStoredStateException::class);
+            expect(fn () => $backend->inspect($key, $policy))->toThrow($exception);
+            expect(fn () => $backend->consume($key, $policy, 1))->toThrow($exception);
+            expect(fn () => $backend->reset($key, $policy))->toThrow($exception);
             expect($state())->toBe($before);
         }
         $executor->execute('redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}', [$redisKey], [$valid, $ttl], true);

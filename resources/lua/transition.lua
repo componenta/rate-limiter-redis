@@ -185,8 +185,12 @@ local function read(key, budget, logBudget)
     if type(n)=="table" and n.err then
         return nil,0,0,string.sub(n.err,1,9)=="WRONGTYPE" and "state" or "backend"
     end
-    if n > maxRecord then return nil,0,0,"state" end
-    if n > budget then return nil,0,0,"capacity" end
+    -- A record larger than the format's hard operational ceiling could
+    -- never have been written by this implementation. A smaller record
+    -- exceeding only the reader's configured budget might be valid old
+    -- state. Do not label its unexamined contents as corrupt.
+    if n > 1048576 then return nil,0,0,"state" end
+    if n > maxRecord or n > budget then return nil,0,0,"capacity" end
     local raw=redis.pcall("GET",key)
     if type(raw)=="table" and raw.err then return nil,0,0,"backend" end
     if raw == false then return nil,0,0,nil end

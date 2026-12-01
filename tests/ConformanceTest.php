@@ -832,3 +832,75 @@ test('historical log state beyond the actual read budget fails without discardin
         cleanLogBudget($transport, $space, $charges);
     }
 });
+
+
+test('historical record byte admission is independent of structural validity and policy mismatch', function (): void {
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '') {
+        test()->markTestSkipped('Requires real Redis.');
+    }
+    $clock = new TestClock();
+    $clock->ms = (int) (microtime(true) * 1000) + 600000;
+    $transport = new RedisSocketExecutor($endpoint);
+    $executor = new ControlledRedisClock($transport, $clock);
+    $space = new RedisKeyspace('historical-bytes:' . bin2hex(random_bytes(12)), 'bytes');
+    $writer = new RedisAtomicBackend($executor, $space, new RedisBackendOptions(maxLogEntries:64));
+    $old = new SlidingWindowLogPolicy(64,10000);
+    $replacement = new FixedWindowPolicy(3,10000);
+    $log = RateLimitCharge::from('historical-bytes','log',$old);
+    $fixed = RateLimitCharge::from('historical-bytes','exhausted',new FixedWindowPolicy(1,60000));
+    $charges = [$log,$fixed];
+    $key = $space->key($log->key);
+    $capture = static fn (): array => logBudgetState($transport,$space,$charges);
+    try {
+        expect($writer->consume($fixed->key,$fixed->policy,1)->accepted)->toBeTrue();
+        for ($i=0;$i<40;++$i) {
+            ++$clock->ms;
+            expect($writer->consume($log->key,$old,1)->accepted)->toBeTrue();
+        }
+        $reply=$transport->execute('return {tostring(redis.call("STRLEN",KEYS[1]))}',[$key],[],false);
+        $bytes=(int)$reply[0];
+        expect($bytes)->toBeGreaterThan(512);
+        $restricted = new RedisAtomicBackend($executor,$space,new RedisBackendOptions(
+            maxLogEntries:64,maxRecordBytes:$bytes-1,maxBatchBytes:1048576,
+        ));
+        $exact = new RedisAtomicBackend($executor,$space,new RedisBackendOptions(
+            maxLogEntries:64,maxRecordBytes:$bytes,maxBatchBytes:1048576,
+        ));
+        $before=$capture();
+
+        // The exact-bound reader proves the state is valid and preserved.
+        expect($exact->inspect($log->key,$old)->remaining)->toBe(24);
+        expect(fn()=> $exact->inspect($log->key,$replacement))
+            ->toThrow(\Componenta\RateLimiter\Exception\PolicyMismatchException::class);
+        foreach ([$old,$replacement] as $policy) {
+            expect(fn()=> $restricted->inspect($log->key,$policy))
+                ->toThrow(\Componenta\RateLimiter\Exception\BackendCapacityException::class);
+            expect(fn()=> $restricted->consume($log->key,$policy,1))
+                ->toThrow(\Componenta\RateLimiter\Exception\BackendCapacityException::class);
+            expect(fn()=> $restricted->reset($log->key,$policy))
+                ->toThrow(\Componenta\RateLimiter\Exception\BackendCapacityException::class);
+            expect($capture())->toBe($before);
+        }
+        if (getenv('REDIS_ATOMIC')==='1') {
+            // The first member denies, but the second member must still
+            // be examined up to the configured resource boundary.
+            expect(fn()=> $restricted->consumeMany(new RateLimitBatch($fixed,$log)))
+                ->toThrow(\Componenta\RateLimiter\Exception\BackendCapacityException::class);
+            expect($capture())->toBe($before);
+        }
+
+        // Expiration alone cannot justify treating an unexamined record
+        // as absent. Controlled logical time keeps its physical TTL alive.
+        $clock->ms += 10000;
+        expect(fn()=> $restricted->inspect($log->key,$replacement))
+            ->toThrow(\Componenta\RateLimiter\Exception\BackendCapacityException::class);
+        expect($capture())->toBe($before);
+        expect($exact->inspect($log->key,$replacement)->remaining)->toBe(3);
+        expect($exact->consume($log->key,$replacement,1)->accepted)->toBeTrue();
+        expect($restricted->inspect($log->key,$replacement)->remaining)->toBe(2);
+        expect($restricted->inspect($fixed->key,$fixed->policy)->remaining)->toBe(0);
+    } finally {
+        cleanLogBudget($transport,$space,$charges);
+    }
+});
