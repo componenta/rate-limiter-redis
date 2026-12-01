@@ -202,7 +202,9 @@ final class MutatedLuaExecutor implements RedisScriptExecutorInterface
  * single targeted mutant. Returning every result preserves the expected
  * snapshots and retry timing rather than merely checking for a rejection.
  * Unexpected domain errors are recorded so a semantic mismatch is visible;
- * infrastructure/protocol errors must fail the test, not kill a mutant.
+ * infrastructure errors must fail the test, not kill a mutant. For the
+ * intentionally altered script only, two specific PHP quota-invariant
+ * rejections count as an observed semantic difference.
  */
 function luaMutationTrace(string $scenario,?array $mutation=null):array
 {
@@ -228,16 +230,32 @@ function luaMutationTrace(string $scenario,?array $mutation=null):array
     $actual=[];
     $expected=[];
     $policies=[];
-    $record=static function(callable $reference,callable $subject)use(&$actual,&$expected):void {
-        $get=static function(callable $call):array {
+    $record=static function(callable $reference,callable $subject)use(&$actual,&$expected,$mutation):void {
+        $get=static function(callable $call,bool $mutated=false):array {
             try {
                 return ['value',serialize($call())];
             } catch (\Componenta\RateLimiter\Exception\PolicyMismatchException|\Componenta\RateLimiter\Exception\InvalidStoredStateException $e) {
                 return ['exception',$e::class];
+            } catch (\Componenta\RateLimiter\Exception\BackendFailureException|\Componenta\RateLimiter\Exception\IndeterminateOperationException $e) {
+                // A mutated Lua response can now be rejected by the PHP
+                // invariant validator before it reaches the trace. Count
+                // only the two expected semantic rejection paths, never
+                // arbitrary exceptions, network failures or timeouts.
+                $cause=$e->getPrevious();
+                if ($mutated && $cause instanceof UnexpectedValueException
+                    && (($e instanceof \Componenta\RateLimiter\Exception\BackendFailureException
+                        && $e->getMessage()==='Invalid Redis inspection response.'
+                        && $cause->getMessage()==='Remaining quota and recovery delay describe incompatible previous-window usage.')
+                    || ($e instanceof \Componenta\RateLimiter\Exception\IndeterminateOperationException
+                        && $e->getMessage()==='Invalid response to a mutating Redis operation.'
+                        && $cause->getMessage()==='Impossible denied quota.'))) {
+                    return ['invalid-wire-invariant',$e::class,$cause->getMessage()];
+                }
+                throw $e;
             }
         };
         $expected[]=$get($reference);
-        $actual[]=$get($subject);
+        $actual[]=$get($subject,$mutation!==null);
     };
     $consume=static function($key,$policy,int $cost)use($record,$memory,$backend,&$policies):void {
         $policies[$key->digest]=[$key,$policy];
