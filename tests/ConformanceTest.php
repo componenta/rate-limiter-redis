@@ -437,3 +437,41 @@ test('largest supported batch returns all 128 snapshots and preserves quota on d
         }
     }
 });
+
+
+test('authoritative time and deadline remain exact at the maximum supported instant', function (): void {
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '') {
+        test()->markTestSkipped('Requires real Redis.');
+    }
+    $m = 4503599627370495;
+    $clock = new TestClock();
+    $clock->ms = $m - 100;
+    $transport = new RedisSocketExecutor($endpoint);
+    $space = new RedisKeyspace('max-time:' . bin2hex(random_bytes(8)));
+    $backend = new RedisBackend(new ControlledRedisClock($transport, $clock), $space);
+    $key = BucketKey::from('boundary', 'time');
+    $policy = new FixedWindowPolicy(3, 100);
+    $redisKey = $space->key($key);
+    try {
+        $accepted = $backend->consume($key, $policy, 2);
+        expect($accepted->accepted)->toBeTrue()
+            ->and($accepted->snapshot->resetAfterMilliseconds)->toBe(100);
+        $ttl = fn () => $transport->execute('return {string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}', [$redisKey], [], false);
+        expect($ttl())->toBe([(string) $m]);
+        $clock->ms++;
+        expect(fn () => $backend->consume($key, $policy, 1))
+            ->toThrow(\Componenta\RateLimiter\Exception\ClockRegressionException::class);
+        $clock->ms = $m + 1;
+        expect(fn () => $backend->inspect($key, $policy))
+            ->toThrow(\Componenta\RateLimiter\Exception\ClockRegressionException::class);
+        $clock->ms = -1;
+        expect(fn () => $backend->reset($key, $policy))
+            ->toThrow(\Componenta\RateLimiter\Exception\ClockRegressionException::class);
+        $clock->ms = $m - 100;
+        expect($backend->inspect($key, $policy)->remaining)->toBe(1);
+        expect($ttl())->toBe([(string) $m]);
+    } finally {
+        $transport->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
+    }
+});

@@ -148,7 +148,6 @@ final class Engine
             if ($policy instanceof TokenBucketPolicy || $policy instanceof GcraPolicy) {
                 $p = $policy->refillTokens;
                 $q = $policy->refillPeriodMilliseconds;
-
             } else {
                 $p = $policy->windowMilliseconds;
                 $q = 0;
@@ -165,6 +164,11 @@ final class Engine
         $mutating = $operation !== 'inspect';
         try {
             $response = $this->executor->execute($this->script, $keys, $arguments, $mutating);
+        } catch (IndeterminateOperationException $e) {
+            // Inspection never submits a quota mutation. An executor may use
+            // a conservative error classification, but the backend knows
+            // that no quota debit or reset could have committed.
+            throw $mutating ? $e : new BackendFailureException('Redis inspection failed.', 0, $e);
         } catch (\Componenta\RateLimiter\Exception\RateLimiterExceptionInterface $e) {
             throw $e;
         } catch (\Throwable $e) {

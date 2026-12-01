@@ -22,4 +22,37 @@ final readonly class RedisBackendOptions
             throw new \InvalidArgumentException('Invalid Redis rate limiter resource bounds.');
         }
     }
+
+    /** @return array{maxLogEntries: int, maxRecordBytes: int, maxBatchSize: int, maxBatchBytes: int, maxRecoveryHorizonMilliseconds: int} */
+    public function __serialize(): array
+    {
+        return [
+            'maxLogEntries' => $this->maxLogEntries,
+            'maxRecordBytes' => $this->maxRecordBytes,
+            'maxBatchSize' => $this->maxBatchSize,
+            'maxBatchBytes' => $this->maxBatchBytes,
+            'maxRecoveryHorizonMilliseconds' => $this->maxRecoveryHorizonMilliseconds,
+        ];
+    }
+
+    /** @param array<array-key, mixed> $data */
+    public function __unserialize(array $data): void
+    {
+        if (count($data) !== 5
+            || !is_int($data['maxLogEntries'] ?? null)
+            || !is_int($data['maxRecordBytes'] ?? null)
+            || !is_int($data['maxBatchSize'] ?? null)
+            || !is_int($data['maxBatchBytes'] ?? null)
+            || !is_int($data['maxRecoveryHorizonMilliseconds'] ?? null)) {
+            throw new \InvalidArgumentException('Invalid serialized Redis backend options.');
+        }
+
+        $this->__construct(
+            $data['maxLogEntries'],
+            $data['maxRecordBytes'],
+            $data['maxBatchSize'],
+            $data['maxBatchBytes'],
+            $data['maxRecoveryHorizonMilliseconds'],
+        );
+    }
 }

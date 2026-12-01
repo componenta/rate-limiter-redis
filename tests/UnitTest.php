@@ -229,3 +229,90 @@ test('wire accepted log cannot have a shorter recovery delay than its window', f
     expect(fn()=> $backend->consume(BucketKey::from('api','log'),new SlidingWindowLogPolicy(3,1000),1))
         ->toThrow(IndeterminateOperationException::class);
 });
+
+
+/** Construct the exact PHP object wire representation without using reflection. */
+function redisConfigWire(string $class, array $fields): string
+{
+    $payload = '';
+    foreach ($fields as $key => $value) {
+        $payload .= serialize($key) . serialize($value);
+    }
+    return sprintf('O:%d:"%s":%d:{%s}', strlen($class), $class, count($fields), $payload);
+}
+
+test('Redis value configurations preserve validated native serialization', function (): void {
+    foreach ([
+        new RedisKeyspace(),
+        new RedisKeyspace('production:auth', 'shared'),
+        new RedisBackendOptions(),
+        new RedisBackendOptions(64, 4096, 8, 8192, 120000),
+    ] as $config) {
+        $restored = unserialize(serialize($config));
+        expect($restored)->toEqual($config);
+        expect(serialize($restored))->toBe(serialize($config));
+    }
+});
+
+test('native restoration cannot bypass keyspace validation or inject hash tags', function (array $fields): void {
+    expect(fn () => unserialize(redisConfigWire(RedisKeyspace::class, $fields)))
+        ->toThrow(InvalidArgumentException::class);
+})->with([
+    [['prefix' => '{foreign}', 'hashTag' => null]],
+    [['prefix' => 'safe', 'hashTag' => 'bad}tag']],
+    [['prefix' => 'safe', 'hashTag' => '']],
+    [['prefix' => '', 'hashTag' => null]],
+    [['prefix' => 42, 'hashTag' => null]],
+    [['prefix' => 'safe', 'hashTag' => 42]],
+    [['prefix' => 'safe', 'foreign' => null]],
+    [['prefix' => 'safe']],
+    [['prefix' => 'safe', 'hashTag' => null, 'extra' => 1]],
+]);
+
+test('native restoration cannot bypass resource ceilings or accept malformed options', function (string $field, mixed $value): void {
+    $fields = (new RedisBackendOptions())->__serialize();
+    $fields[$field] = $value;
+    expect(fn () => unserialize(redisConfigWire(RedisBackendOptions::class, $fields)))
+        ->toThrow(InvalidArgumentException::class);
+})->with([
+    ['maxLogEntries', 8193],
+    ['maxLogEntries', '1024'],
+    ['maxRecordBytes', 511],
+    ['maxRecordBytes', null],
+    ['maxBatchSize', 129],
+    ['maxBatchSize', 1.0],
+    ['maxBatchBytes', 4194305],
+    ['maxBatchBytes', false],
+    ['maxRecoveryHorizonMilliseconds', 4503599627370496],
+    ['maxRecoveryHorizonMilliseconds', '1000'],
+    ['unknownField', 1],
+]);
+
+test('missing serialized resource option is rejected rather than defaulted', function (): void {
+    $fields = (new RedisBackendOptions())->__serialize();
+    unset($fields['maxBatchBytes']);
+    expect(fn () => unserialize(redisConfigWire(RedisBackendOptions::class, $fields)))
+        ->toThrow(InvalidArgumentException::class);
+});
+
+test('an indeterminate custom executor failure is only indeterminate for a mutation', function (): void {
+    $failure = new IndeterminateOperationException('Unknown command result.');
+    $executor = new class($failure) implements RedisScriptExecutorInterface {
+        public function __construct(private readonly IndeterminateOperationException $failure) {}
+        public function execute(string $script, array $keys, array $arguments, bool $mutating): array
+        {
+            throw $this->failure;
+        }
+    };
+    $backend = new RedisBackend($executor);
+    $key = BucketKey::from('api', 'x');
+    $policy = new FixedWindowPolicy(3, 1000);
+    expect(fn () => $backend->consume($key, $policy, 1))->toThrow(IndeterminateOperationException::class);
+    expect(fn () => $backend->reset($key, $policy))->toThrow(IndeterminateOperationException::class);
+    try {
+        $backend->inspect($key, $policy);
+        throw new RuntimeException('Expected known inspection failure.');
+    } catch (BackendFailureException $e) {
+        expect($e->getPrevious())->toBe($failure);
+    }
+});
