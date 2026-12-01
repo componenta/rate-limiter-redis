@@ -165,6 +165,9 @@ jobs:
           openssl req -new -newkey rsa:2048 -nodes -subj '/CN=localhost' -keyout server.key -out server.csr
           printf 'subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n' > server.ext
           openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 1 -extfile server.ext -out server.crt
+          openssl req -new -newkey rsa:2048 -nodes -subj '/CN=Redis IPv6 test' -keyout ipv6.key -out ipv6.csr
+          printf 'subjectAltName=IP:::1\nextendedKeyUsage=serverAuth\n' > ipv6.ext
+          openssl x509 -req -in ipv6.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 1 -extfile ipv6.ext -out ipv6.crt
           openssl req -new -newkey rsa:2048 -nodes -subj '/CN=Rate limiter test' -keyout client.key -out client.csr
           printf 'extendedKeyUsage=clientAuth\n' > client.ext
           openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 1 -extfile client.ext -out client.crt

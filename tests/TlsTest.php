@@ -116,3 +116,113 @@ test('an unresponsive TLS peer cannot consume the default PHP socket timeout', f
         expect(pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0)->toBeTrue();
     }
 });
+
+
+/**
+ * Exercise real IPv6 TLS handshakes using generated certificates and a small
+ * PHP TLS peer. No real Redis admin settings or external hosts are required.
+ * The peer must observe a command only on the authenticated connection.
+ */
+function ipv6TlsPeer(string $certificate, string $key, int $protocol, bool $valid, callable $client): void
+{
+    $context = stream_context_create(['ssl' => [
+        'local_cert' => $certificate,
+        'local_pk' => $key,
+        'verify_peer' => false,
+    ]]);
+    $listener = @stream_socket_server('tcp://[::1]:0', $errno, $error, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $context);
+    if ($listener === false) {
+        test()->markTestSkipped('Requires IPv6 loopback.');
+    }
+    $endpoint = stream_socket_get_name($listener, false);
+    $pid = pcntl_fork();
+    if ($pid === -1) {
+        fclose($listener);
+        throw new RuntimeException('Cannot fork IPv6 TLS fixture.');
+    }
+    if ($pid === 0) {
+        $peer = stream_socket_accept($listener, 3.0);
+        if ($peer === false) {
+            fclose($listener);
+            exit(1);
+        }
+        stream_set_timeout($peer, 3);
+        try {
+            // Expected handshake failures on negative cases are local to
+            // this child. Never interpret a warning as a successful test.
+            set_error_handler(static fn (): bool => true);
+            try {
+                $secured = stream_socket_enable_crypto($peer, true, $protocol);
+                if ($secured !== true) {
+                    exit($valid ? 2 : 0);
+                }
+                $line = fgets($peer);
+            } finally {
+                restore_error_handler();
+            }
+            if (!$valid) {
+                // In TLS 1.3 the server can finish its handshake before
+                // the client's certificate-name check; no command is safe.
+                exit($line === false || $line === '' ? 0 : 3);
+            }
+            $script = 'return {"ok"}';
+            $expected = ['EVALSHA', sha1($script), '1', 'ipv6-tls'];
+            if ($line !== "*4\r\n") {
+                exit(4);
+            }
+            foreach ($expected as $part) {
+                if (fgets($peer) !== '$' . strlen($part) . "\r\n") {
+                    exit(5);
+                }
+                $read = '';
+                while (strlen($read) < strlen($part) + 2) {
+                    $chunk = fread($peer, strlen($part) + 2 - strlen($read));
+                    if ($chunk === false || $chunk === '') {
+                        exit(6);
+                    }
+                    $read .= $chunk;
+                }
+                if ($read !== $part . "\r\n") {
+                    exit(7);
+                }
+            }
+            exit(fwrite($peer, "*1\r\n$2\r\nok\r\n") === 12 ? 0 : 8);
+        } finally {
+            fclose($peer);
+            fclose($listener);
+        }
+    }
+
+    fclose($listener);
+    try {
+        $client($endpoint);
+    } finally {
+        pcntl_waitpid($pid, $status);
+        expect(pcntl_wifexited($status))->toBeTrue();
+        expect(pcntl_wexitstatus($status))->toBe(0);
+    }
+}
+
+test('IPv6 TLS verifies the literal IP SAN for both supported TLS versions', function (int $protocol): void {
+    $dir = getenv('REDIS_TLS_FIXTURES');
+    if ($dir === false || $dir === '' || !function_exists('pcntl_fork')) {
+        test()->markTestSkipped('Requires TLS fixtures and pcntl.');
+    }
+    $ca = $dir . '/ca.crt';
+    $operation = static fn (RedisSocketExecutor $executor): array => $executor->execute('return {"ok"}', ['ipv6-tls'], [], true);
+
+    ipv6TlsPeer($dir . '/ipv6.crt', $dir . '/ipv6.key', $protocol, true,
+        static function (string $endpoint) use ($ca, $operation): void {
+            $executor = new RedisSocketExecutor($endpoint, tls: true, tlsCaFile: $ca);
+            expect($operation($executor))->toBe(['ok']);
+            $executor->close();
+        });
+
+    // Same trusted CA but DNS-only certificate: a certificate for localhost
+    // must not be accepted for the literal address ::1.
+    ipv6TlsPeer($dir . '/server.crt', $dir . '/server.key', $protocol, false,
+        static function (string $endpoint) use ($ca, $operation): void {
+            $executor = new RedisSocketExecutor($endpoint, tls: true, tlsCaFile: $ca);
+            expectTlsConnectionFailure(fn () => $operation($executor));
+        });
+})->with([STREAM_CRYPTO_METHOD_TLSv1_2_SERVER, STREAM_CRYPTO_METHOD_TLSv1_3_SERVER]);

@@ -21,6 +21,13 @@ final class RespConnection
         if (str_starts_with($uri, 'tls://')) {
             // Keep identity validation enabled and exclude obsolete TLS versions.
             $ssl['crypto_method'] = STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT;
+            // PHP's implicit peer-name extraction from a bracketed IPv6
+            // socket URI can fail to match an otherwise correct IP SAN.
+            // Use the unbracketed literal as the certificate identity,
+            // never a DNS alias or an option supplied by the caller.
+            if (preg_match('/\Atls:\/\/\[([0-9A-Fa-f:.]+)\]:[0-9]+\z/', $uri, $matches) === 1) {
+                $ssl['peer_name'] = $matches[1];
+            }
             $ssl += $tlsOptions;
         }
         $context = stream_context_create(['ssl' => $ssl]);
