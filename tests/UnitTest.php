@@ -694,3 +694,35 @@ test('mixed denied batches honor full-capacity and previous-window retry bounds 
     $executor->reply=['ok','0','60','1','60','1','80'];
     expect($backend->consumeMany(new RateLimitBatch($log,$counter))->retryAfterMilliseconds)->toBe(60);
 });
+
+
+test('a first fixed-window debit must start a full window even in an atomic batch', function (): void {
+    $executor = new RecordingExecutor();
+    $backend = new RedisAtomicBackend($executor);
+    $policy = new FixedWindowPolicy(10, 100);
+    $charge = RateLimitCharge::from('api', 'fixed-first', $policy, 3);
+    $other = RateLimitCharge::from('api', 'fixed-other', new FixedWindowPolicy(5, 200), 2);
+
+    foreach ([1, 50, 99] as $reset) {
+        $executor->reply = ['ok', '1', '0', '7', (string) $reset];
+        expect(fn () => $backend->consume($charge->key, $policy, 3))->toThrow(IndeterminateOperationException::class);
+        $executor->reply = ['ok', '1', '0', '3', '200', '7', (string) $reset];
+        expect(fn () => $backend->consumeMany(new RateLimitBatch($other, $charge)))->toThrow(IndeterminateOperationException::class);
+    }
+
+    $executor->reply = ['ok', '1', '0', '7', '100'];
+    expect($backend->consume($charge->key, $policy, 3)->snapshot->resetAfterMilliseconds)->toBe(100);
+    // Previous usage permits a shorter window; do not reject real debits.
+    $executor->reply = ['ok', '1', '0', '6', '50'];
+    expect($backend->consume($charge->key, $policy, 3)->snapshot->resetAfterMilliseconds)->toBe(50);
+    $executor->reply = ['ok', '1', '0', '3', '200', '6', '50'];
+    $result = $backend->consumeMany(new RateLimitBatch($other, $charge));
+    expect($result->accepted)->toBeTrue()
+        ->and($result->snapshots[1]->resetAfterMilliseconds)->toBe(50);
+
+    // Inspection and denial do not imply that the current call started a window.
+    $executor->reply = ['ok', '7', '50'];
+    expect($backend->inspect($charge->key, $policy)->resetAfterMilliseconds)->toBe(50);
+    $executor->reply = ['ok', '0', '50', '7', '50'];
+    expect($backend->consume($charge->key, $policy, 8)->retryAfterMilliseconds)->toBe(50);
+});

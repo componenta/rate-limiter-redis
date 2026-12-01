@@ -47,6 +47,11 @@ final class Engine
                 }
                 $policy = $charge->policy;
                 if ($accepted) {
+                    if ($policy instanceof FixedWindowPolicy
+                        && $snapshot->remaining === $snapshot->limit - $charge->cost
+                        && $snapshot->resetAfterMilliseconds !== $policy->windowMilliseconds) {
+                        throw new \UnexpectedValueException('A first fixed-window debit must start a complete window.');
+                    }
                     if ($policy instanceof SlidingWindowLogPolicy
                         && $snapshot->resetAfterMilliseconds !== $policy->windowMilliseconds) {
                         throw new \UnexpectedValueException('Impossible accepted log recovery delay.');
