@@ -547,6 +547,7 @@ test('numeric aliases cannot enter the Redis endpoint allowlist as DNS identitie
     '2130706433', '0x7f000001', '0X7F000001', '017700000001',
     '0x7f.0.0.1', '0177.1', '127.0.0.1.', '127.1.',
     'redis..example', '-redis.example', 'redis-.example', '.',
+    'redis-.', 'redis.example-.', '9--.',
     "127.0.0.1\0junk", "redis\0.example", "redis\n.example", 'redis/example',
     str_repeat('a',64) . '.example',
 ]);
