@@ -161,13 +161,79 @@ test('inherited executor rejects operations after fork', function (): void {
             $executor->execute('return {"ok"}',['key'],[],true);
             exit(1);
         } catch (BackendFailureException $e) {
-            exit($e->getMessage() === 'Create a new Redis executor after fork.' ? 0 : 2);
+            if ($e->getMessage() !== 'Create a new Redis executor after fork.') {
+                exit(2);
+            }
+            try {
+                $executor->close();
+                exit(4);
+            } catch (LogicException $closeError) {
+                exit($closeError->getMessage() === 'Cannot use an inherited Redis executor.' ? 0 : 5);
+            }
         } catch (Throwable) {
             exit(3);
         }
     }
     pcntl_waitpid($pid,$status);
     expect(pcntl_wifexited($status))->toBeTrue()->and(pcntl_wexitstatus($status))->toBe(0);
+});
+
+test('overlapping execution and close cannot disturb an active Redis request', function (): void {
+    if (!function_exists('pcntl_fork') || !function_exists('pcntl_async_signals') || !function_exists('posix_kill')) {
+        test()->markTestSkipped('Requires pcntl and POSIX signals.');
+    }
+    $parent = getmypid();
+    $script = 'return {"ok"}';
+
+    fakeRedis(static function ($connection) use ($parent, $script): void {
+        if (readCommand($connection) !== ['EVALSHA', sha1($script), '1', 'first']) {
+            throw new RuntimeException('Unexpected first command.');
+        }
+        // The client is inside the production request path when the signal
+        // is sent. Its handler attempts reentrant use of the same executor.
+        if (!posix_kill($parent, SIGUSR1)) {
+            throw new RuntimeException('Cannot signal active test client.');
+        }
+        fwrite($connection, "*1\r\n$2\r\nok\r\n");
+
+        // Only the next independent operation may reach this connection.
+        if (readCommand($connection) !== ['EVALSHA', sha1($script), '1', 'second']) {
+            throw new RuntimeException('Reentrant operation reached the socket.');
+        }
+        fwrite($connection, "*1\r\n$4\r\ndone\r\n");
+    }, static function (RedisSocketExecutor $executor) use ($script): void {
+        $errors = [];
+        $previousHandler = pcntl_signal_get_handler(SIGUSR1);
+        $previousAsync = pcntl_async_signals();
+        try {
+            pcntl_signal(SIGUSR1, static function () use ($executor, $script, &$errors): void {
+                try {
+                    $executor->execute($script, ['overlap'], [], true);
+                    $errors[] = 'unexpected execution';
+                } catch (Throwable $e) {
+                    $errors[] = [$e::class, $e->getMessage()];
+                }
+                try {
+                    $executor->close();
+                    $errors[] = 'unexpected close';
+                } catch (Throwable $e) {
+                    $errors[] = [$e::class, $e->getMessage()];
+                }
+            }, true);
+            pcntl_async_signals(true);
+
+            expect($executor->execute($script, ['first'], [], true))->toBe(['ok']);
+            expect($errors)->toBe([
+                [BackendFailureException::class, 'Redis executor is already executing an operation.'],
+                [LogicException::class, 'Cannot close an active Redis executor.'],
+            ]);
+            expect($executor->execute($script, ['second'], [], true))->toBe(['done']);
+            $executor->close();
+        } finally {
+            pcntl_signal(SIGUSR1, $previousHandler);
+            pcntl_async_signals($previousAsync);
+        }
+    });
 });
 
 test('lost actual Redis commit acknowledgement is never replayed', function (): void {
