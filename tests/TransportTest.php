@@ -597,6 +597,46 @@ test('incomplete response must respect the command deadline and close the connec
 });
 
 
+test('continuous reply progress cannot renew the absolute command deadline', function (bool $mutating): void {
+    fakeRedis(static function ($connection, $listener): void {
+        readCommand($connection);
+        fwrite($connection, "*1\r\n\$64\r\n");
+        // Each fragment arrives well within the nominal 150ms command
+        // timeout. Completing the entire frame takes at least 1.28s.
+        // An inactivity timeout alone would incorrectly accept this reply.
+        for ($i = 0; $i < 64; ++$i) {
+            $read = [$connection, $listener];
+            $write = $except = null;
+            $ready = stream_select($read, $write, $except, 0, 20000);
+            if ($ready === false) {
+                throw new RuntimeException('Cannot observe the client connection.');
+            }
+            if ($ready > 0) {
+                if ($ready !== 1 || $read[0] !== $connection
+                    || fread($connection, 1) !== '' || !feof($connection)) {
+                    throw new RuntimeException('Client replayed a command instead of closing.');
+                }
+                return;
+            }
+            if (@fwrite($connection, 'x') !== 1) {
+                // A close can race with the preceding select. Only actual
+                // client EOF, never an arbitrary write failure, passes.
+                $byte = @fread($connection, 1);
+                if (($byte === '' || $byte === false) && feof($connection)) {
+                    return;
+                }
+                throw new RuntimeException('Unexpected fixture write failure.');
+            }
+        }
+        fwrite($connection, "\r\n");
+        throw new RuntimeException('Client allowed the full slow reply to arrive.');
+    }, static function (RedisSocketExecutor $executor) use ($mutating): void {
+        expect(fn () => $executor->execute('return {}', ['key'], [], $mutating))
+            ->toThrow($mutating ? IndeterminateOperationException::class : BackendFailureException::class);
+    }, 0.15);
+})->with([true, false]);
+
+
 test('cluster bootstrap failure is not replayed and the next operation uses the alternate seed', function (): void {
     $script = 'return {"ok"}';
     $command = ['EVALSHA', sha1($script), '1', '{key}:a'];
