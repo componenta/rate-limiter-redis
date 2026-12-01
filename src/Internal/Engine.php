@@ -182,6 +182,52 @@ final class Engine
         return [$minimum, $maximum];
     }
 
+    /**
+     * Necessary retry interval for a denying counter with current-window usage.
+     *
+     * Put W = window, b = time until its boundary, u = capacity - remaining,
+     * and T = capacity - cost. The hidden counts c >= 1 and p >= 0 satisfy
+     * (u-1)*W < c*W+p*b <= u*W. Before the boundary only p decays;
+     * afterwards only c decays. All scaled products are bounded by C*W.
+     * The upper endpoint is attainable with c=u,p=0. The lower endpoint
+     * is conservative in the first phase (exact when b=W) and exact if
+     * no feasible current count can recover before the boundary.
+     *
+     * @return array{int, int}
+     */
+    private static function currentCounterRetryBounds(SlidingWindowCounterPolicy $policy, RateLimitSnapshot $snapshot, int $cost): array
+    {
+        $window = $policy->windowMilliseconds;
+        $boundary = $snapshot->resetAfterMilliseconds - $window;
+        $used = $policy->capacity - $snapshot->remaining;
+        $threshold = $policy->capacity - $cost;
+        $minimumCurrent = max(1, $used - self::ceilDiv($policy->capacity * $boundary, $window));
+        $latest = $boundary + self::ceilDiv(($used - $threshold) * $window, $used);
+
+        if ($minimumCurrent > $threshold) {
+            // Every feasible state must cross the boundary. The delay
+            // b+ceil((c-T)*W/c) is monotone in the current count.
+            return [
+                $boundary + self::ceilDiv(($minimumCurrent - $threshold) * $window, $minimumCurrent),
+                $latest,
+            ];
+        }
+
+        // At least one current unit consumes W credits. Bound the largest
+        // possible previous count, and the smallest strictly positive
+        // excess over the lower whole-unit edge. Both c*W and p*b are
+        // multiples of gcd(W,b), which tightens the excess at exact boundaries.
+        $maximumPrevious = min($policy->capacity, intdiv(($used - 1) * $window, $boundary));
+        $a = $window;
+        $b = $boundary;
+        while ($b !== 0) {
+            [$a, $b] = [$b, $a % $b];
+        }
+        $minimumDeficit = ($used - $threshold - 1) * $window + $a;
+
+        return [self::ceilDiv($minimumDeficit, $maximumPrevious), $latest];
+    }
+
     /** @return array{int, int} Inclusive possible retry bounds for a denying bucket. */
     private static function retryBounds(RateLimitCharge $charge, RateLimitSnapshot $snapshot): array
     {
@@ -203,6 +249,9 @@ final class Engine
                 $boundary - intdiv($threshold, $minimum),
                 $boundary - intdiv($threshold, $maximum),
             ];
+        }
+        if ($policy instanceof SlidingWindowCounterPolicy) {
+            return self::currentCounterRetryBounds($policy, $snapshot, $charge->cost);
         }
         if ($policy instanceof TokenBucketPolicy || $policy instanceof GcraPolicy) {
             [$minDebt, $maxDebt] = self::continuousDebtBounds($policy, $snapshot);
