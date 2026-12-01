@@ -182,7 +182,7 @@ jobs:
           docker exec rl-tls redis-cli --tls --cacert /certs/ca.crt --cert /certs/client.crt --key /certs/client.key -h localhost -p 7200 ping | grep -q PONG
       - run: composer config repositories.rate-limiter vcs https://github.com/componenta/rate-limiter.git
       - run: composer install --no-interaction --prefer-dist
-      - run: composer test:coverage
+      - run: composer test:coverage -- --min=95
       - if: always()
         run: docker rm -f rl-tls || true
 
@@ -210,4 +210,4 @@ jobs:
           coverage: pcov
       - run: composer config repositories.rate-limiter vcs https://github.com/componenta/rate-limiter.git
       - run: composer install --no-interaction --prefer-dist
-      - run: composer test:mutation -- --parallel --processes=4
+      - run: composer test:mutation -- --parallel --processes=4 --min=90

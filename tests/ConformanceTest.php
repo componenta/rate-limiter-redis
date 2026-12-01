@@ -478,7 +478,7 @@ test('authoritative time and deadline remain exact at the maximum supported inst
 
 
 /** @return array{RedisAtomicBackend, TestClock, RedisSocketExecutor, RedisKeyspace} */
-function logBudgetFixture(int $perLog, int $aggregate): array
+function logBudgetFixture(int $perLog, int $aggregate, ?array $mutation = null): array
 {
     $endpoint = getenv('REDIS_ENDPOINT');
     if ($endpoint === false || $endpoint === '' || getenv('REDIS_ATOMIC') !== '1') {
@@ -488,7 +488,11 @@ function logBudgetFixture(int $perLog, int $aggregate): array
     $clock->ms = (int) (microtime(true) * 1000) + 600000;
     $transport = new RedisSocketExecutor($endpoint);
     $space = new RedisKeyspace('log-budget:' . bin2hex(random_bytes(12)), 'budget');
-    $backend = new RedisAtomicBackend(new ControlledRedisClock($transport, $clock), $space,
+    $executor = new ControlledRedisClock($transport, $clock);
+    if ($mutation !== null) {
+        $executor = new MutatedLuaExecutor($executor, ...$mutation);
+    }
+    $backend = new RedisAtomicBackend($executor, $space,
         new RedisBackendOptions(maxLogEntries: $perLog, maxBatchLogEntries: $aggregate));
     return [$backend, $clock, $transport, $space];
 }
@@ -628,6 +632,134 @@ test('pruning a prefix reduces planned output but not consumed read budget', fun
         $accepted = $backend->consumeMany(new RateLimitBatch($a, $b));
         expect($accepted->accepted)->toBeTrue();
         expect(array_map(static fn ($s) => $s->remaining, $accepted->snapshots))->toBe([2, 2]);
+    } finally {
+        cleanLogBudget($transport, $space, $charges);
+    }
+});
+
+
+/**
+ * Deterministic isolated traces for targeted log-budget mutants. A test
+ * must distinguish accepted/denied/capacity outcomes and actual state
+ * changes. Unexpected execution failures must not count as killed mutants.
+ */
+function logBudgetMutationTrace(string $scenario, ?array $mutation = null): array
+{
+    [$perLog, $aggregate] = match ($scenario) {
+        'fresh' => [2, 2],
+        'prune' => [4, 4],
+        'read', 'expired', 'coalesce', 'append' => [3, 3],
+        default => throw new LogicException('Unknown journal-budget trace.'),
+    };
+    [$backend, $clock, $transport, $space] = logBudgetFixture($perLog, $aggregate, $mutation);
+    $policy = new SlidingWindowLogPolicy($perLog, 100);
+    $a = RateLimitCharge::from('log-mutation', 'a', $policy);
+    $b = RateLimitCharge::from('log-mutation', 'b', $policy);
+    $charges = [$a, $b];
+    if ($scenario === 'fresh') {
+        $charges[] = RateLimitCharge::from('log-mutation', 'c', $policy);
+    }
+    try {
+        $setup = static function (RateLimitCharge $charge, int $cost = 1) use ($backend): void {
+            if (!$backend->consume($charge->key, $charge->policy, $cost)->accepted) {
+                throw new LogicException('Mutation trace fixture failed.');
+            }
+        };
+        switch ($scenario) {
+            case 'fresh':
+                break;
+            case 'read':
+            case 'expired':
+                $setup($a);
+                $setup($b);
+                ++$clock->ms;
+                $setup($a, 2);
+                $setup($b, 2);
+                if ($scenario === 'expired') {
+                    $clock->ms += 100;
+                }
+                break;
+            case 'coalesce':
+            case 'append':
+                $setup($a);
+                ++$clock->ms;
+                $setup($a);
+                $setup($b);
+                if ($scenario === 'append') {
+                    ++$clock->ms;
+                }
+                break;
+            case 'prune':
+                $setup($a);
+                $setup($b);
+                ++$clock->ms;
+                $setup($a);
+                $setup($b);
+                $clock->ms += 99;
+                break;
+        }
+        $before = logBudgetState($transport, $space, $charges);
+        try {
+            $result = $backend->consumeMany(new RateLimitBatch(...$charges));
+            $outcome = $result->accepted ? 'accepted' : 'denied';
+        } catch (\Componenta\RateLimiter\Exception\BackendCapacityException) {
+            $outcome = 'capacity';
+        }
+        return [$outcome, logBudgetState($transport, $space, $charges) !== $before];
+    } finally {
+        cleanLogBudget($transport, $space, $charges);
+    }
+}
+
+test('targeted Lua journal budget mutations change an independently asserted trace', function (
+    string $scenario,
+    string $expected,
+    string $needle,
+    string $replacement,
+): void {
+    $reference = [$expected, $expected === 'accepted'];
+    expect(logBudgetMutationTrace($scenario))->toBe($reference);
+    expect(logBudgetMutationTrace($scenario, [$needle, $replacement]))->not->toBe($reference);
+})->with([
+    ['read', 'capacity', 'if count>=logBudget then', 'if false and count>=logBudget then'],
+    ['read', 'capacity', 'totalLogRead=totalLogRead+count', 'totalLogRead=totalLogRead'],
+    ['expired', 'capacity', 'if now >= s.expiry then return nil,n,count,nil end', 'if now >= s.expiry then return nil,n,0,nil end'],
+    ['fresh', 'capacity', 'if count>maxLog or count>maxBatchLog-totalLogWrite then', 'if count>maxLog then'],
+    ['fresh', 'capacity', 'totalLogWrite=totalLogWrite+count', 'totalLogWrite=totalLogWrite'],
+    ['coalesce', 'accepted', 'local count=(#entries-first+1)/2+(merged and 0 or 1)', 'local count=(#entries-first+1)/2+1'],
+    ['append', 'capacity', 'local count=(#entries-first+1)/2+(merged and 0 or 1)', 'local count=(#entries-first+1)/2'],
+    ['prune', 'accepted', 'local count=(#entries-first+1)/2+(merged and 0 or 1)', 'local count=#entries/2+(merged and 0 or 1)'],
+]);
+
+test('exhausted read budget never examines an invalid journal suffix or changes either bucket', function (): void {
+    [$backend, $clock, $transport, $space] = logBudgetFixture(3, 3);
+    $policy = new SlidingWindowLogPolicy(3, 1000);
+    $a = RateLimitCharge::from('log-budget', 'a', $policy);
+    $b = RateLimitCharge::from('log-budget', 'b', $policy);
+    $charges = [$a, $b];
+    $keyB = $space->key($b->key);
+    try {
+        foreach ($charges as $charge) {
+            expect($backend->consume($charge->key, $policy, 1)->accepted)->toBeTrue();
+        }
+        ++$clock->ms;
+        foreach ($charges as $charge) {
+            expect($backend->consume($charge->key, $policy, 1)->accepted)->toBeTrue();
+        }
+        $transport->execute(
+            'local raw=redis.call("GET",KEYS[1]); local invalid=string.gsub(raw,"|[0-9]+$","|0"); redis.call("SET",KEYS[1],invalid,"KEEPTTL"); return {"ok"}',
+            [$keyB], [], true,
+        );
+        // Reading B alone has enough budget to discover the zero cost.
+        expect(fn () => $backend->inspect($b->key, $policy))
+            ->toThrow(\Componenta\RateLimiter\Exception\InvalidStoredStateException::class);
+        $before = logBudgetState($transport, $space, $charges);
+        // After reading A, only one entry remains in the aggregate budget.
+        // The second timestamp of B is beyond the budget; its cost must not
+        // be decoded to distinguish corruption from resource exhaustion.
+        expect(fn () => $backend->consumeMany(new RateLimitBatch($a, $b)))
+            ->toThrow(\Componenta\RateLimiter\Exception\BackendCapacityException::class);
+        expect(logBudgetState($transport, $space, $charges))->toBe($before);
     } finally {
         cleanLogBudget($transport, $space, $charges);
     }

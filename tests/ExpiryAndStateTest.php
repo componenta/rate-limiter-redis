@@ -70,3 +70,101 @@ test('wrong type malformed state and missing expiry are rejected without resetti
         $cleanup();
     }
 });
+
+
+test('decoder rejects malformed headers and policy payloads without changing stored bytes or TTL', function (): void {
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '') {
+        test()->markTestSkipped('Requires real Redis.');
+    }
+    $executor = new RedisSocketExecutor($endpoint);
+    $space = new RedisKeyspace('codec:' . bin2hex(random_bytes(12)));
+    $backend = new RedisBackend($executor, $space);
+    $policies = [
+        new FixedWindowPolicy(4, 60000),
+        new \Componenta\RateLimiter\Policy\SlidingWindowLogPolicy(4, 60000),
+        new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(4, 60000),
+        new \Componenta\RateLimiter\Policy\TokenBucketPolicy(4, 1, 60000),
+        new \Componenta\RateLimiter\Policy\GcraPolicy(4, 1, 60000),
+    ];
+    $set = static function (string $key, string $raw, string $ttl) use ($executor): void {
+        $result = $executor->execute('redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}', [$key], [$raw, $ttl], true);
+        expect($result)->toBe(['ok']);
+    };
+    $state = static fn (string $key): array => $executor->execute(
+        'return {redis.sha1hex(redis.call("GET",KEYS[1])),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}', [$key], [], false,
+    );
+    foreach ($policies as $index => $policy) {
+        $bucket = BucketKey::from('codec', (string) $index);
+        $redisKey = $space->key($bucket);
+        try {
+            expect($backend->consume($bucket, $policy, 2)->accepted)->toBeTrue();
+            [$raw, $ttl] = $executor->execute(
+                'return {redis.call("GET",KEYS[1]),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}',
+                [$redisKey], [], false,
+            );
+            $fields = explode('|', $raw);
+            $field = static fn (int $at, string $value): string => implode('|', array_replace($fields, [$at => $value]));
+            $corruptions = [
+                'empty' => '',
+                'truncated-header' => implode('|', array_slice($fields, 0, 7)),
+                'wrong-version' => $field(0, '2'),
+                'unknown-algorithm' => $field(1, 'unknown'),
+                'invalid-fingerprint' => $field(2, str_repeat('g', 64)),
+                'zero-capacity' => $field(3, '0'),
+                'noncanonical-capacity' => $field(3, '04'),
+                'zero-period' => $field(4, '0'),
+                'negative-observation' => $field(6, '-1'),
+                'nonpositive-deadline' => $field(7, '0'),
+                'empty-payload' => implode('|', array_slice($fields, 0, 8)),
+                'extra-empty-field' => $raw . '|',
+                'extra-field' => $raw . '|1',
+            ];
+            $last = (int) $fields[6];
+            if ($policy instanceof \Componenta\RateLimiter\Policy\SlidingWindowLogPolicy) {
+                $corruptions += [
+                    'zero-entry-cost' => $field(9, '0'),
+                    'excess-entry-cost' => $field(9, '5'),
+                    'oldest-outside-window' => $field(8, (string) ($last - $policy->windowMilliseconds)),
+                    'tail-not-observed' => $field(8, (string) ($last - 1)),
+                    'duplicate-timestamp' => $raw . '|' . $last . '|1',
+                    'odd-pair' => implode('|', array_slice($fields, 0, -1)),
+                ];
+            } elseif ($policy instanceof FixedWindowPolicy) {
+                $corruptions += [
+                    'start-after-observation' => $field(8, (string) ($last + 1)),
+                    'zero-used' => $field(9, '0'),
+                    'excess-used' => $field(9, '5'),
+                ];
+            } elseif ($policy instanceof \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy) {
+                $corruptions += [
+                    'previous-over-capacity' => $field(8, '5'),
+                    'zero-current' => $field(9, '0'),
+                    'scaled-usage-over-capacity' => implode('|', array_replace($fields, [8 => '1', 9 => '4'])),
+                ];
+            } else {
+                $corruptions += [
+                    'zero-debt' => $field(8, '0'),
+                    'debt-over-capacity' => $field(8, (string) ($policy->capacity * $policy->refillPeriodMilliseconds + 1)),
+                    'debt-deadline-mismatch' => $field(8, '1'),
+                ];
+            }
+            foreach ($corruptions as $name => $corrupt) {
+                $set($redisKey, $corrupt, $ttl);
+                $before = $state($redisKey);
+                expect(fn () => $backend->inspect($bucket, $policy))->toThrow(InvalidStoredStateException::class);
+                expect(fn () => $backend->consume($bucket, $policy, 1))->toThrow(InvalidStoredStateException::class);
+                expect(fn () => $backend->reset($bucket, $policy))->toThrow(InvalidStoredStateException::class);
+                expect($state($redisKey))->toBe($before);
+            }
+            // A well-formed record with an earlier physical deadline cannot
+            // safely be accepted as intact state.
+            $set($redisKey, $raw, (string) ((int) $ttl - 1));
+            expect(fn () => $backend->consume($bucket, $policy, 1))->toThrow(InvalidStoredStateException::class);
+            $set($redisKey, $raw, $ttl);
+            expect($backend->inspect($bucket, $policy)->remaining)->toBe(2);
+        } finally {
+            $executor->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
+        }
+    }
+});
