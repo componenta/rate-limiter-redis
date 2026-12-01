@@ -180,6 +180,14 @@ test('invalid transport configuration is rejected before connecting', function (
 })->with([
     [['seed'=>'tcp://localhost:6379']],
     [['seed'=>'localhost:65536']],
+    [['seed'=>'localhost']],
+    [['seed'=>':6379']],
+    [['seed'=>'localhost:0']],
+    [['seed'=>'[127.0.0.1]:6379']],
+    [['seed'=>'[1:::2]:6379']],
+    [['seed'=>'[::g]:6379']],
+    [['seed'=>'[::1]:65536']],
+    [['cluster'=>true,'clusterNodes'=>['[1:::2]:6379']]],
     [['clusterNodes'=>['localhost:6380']]],
     [['cluster'=>true,'clusterNodes'=>[123]]],
     [['username'=>'user']],
@@ -339,3 +347,16 @@ test('aggregate log work budget is bounded and round-trips as an explicit option
     expect(fn () => unserialize(redisConfigWire(RedisBackendOptions::class, $fields)))
         ->toThrow(InvalidArgumentException::class);
 });
+
+
+test('equivalent IPv6 endpoint spellings have a canonical socket identity', function (string $endpoint, string $expected): void {
+    $executor = new RedisSocketExecutor($endpoint);
+    expect($executor->__debugInfo()['seed'])->toBe($expected);
+})->with([
+    ['[0:0:0:0:0:0:0:1]:6379', '[::1]:6379'],
+    ['::1:6379', '[::1]:6379'],
+    ['[2001:0DB8:0:0:0:0:0:1]:6379', '[2001:db8::1]:6379'],
+    ['[::ffff:192.0.2.1]:6379', '[::ffff:192.0.2.1]:6379'],
+    ['127.0.0.1:6379', '127.0.0.1:6379'],
+    ['redis.internal:6379', 'redis.internal:6379'],
+]);

@@ -286,7 +286,7 @@ test('a refused connection cannot have committed a quota operation', function ()
 
 
 /** Two isolated peers for deterministic cluster redirect failure paths. */
-function fakeRedisPair(callable $server,callable $client):void
+function fakeRedisPair(callable $server,callable $client,string $host = '127.0.0.1'):void
 {
     if (!function_exists('pcntl_fork')) {
         test()->markTestSkipped('Requires pcntl.');
@@ -294,7 +294,7 @@ function fakeRedisPair(callable $server,callable $client):void
     $listeners=[];
     $nodes=[];
     for ($i=0;$i<2;++$i) {
-        $listener=stream_socket_server('tcp://127.0.0.1:0',$errno,$error);
+        $listener=stream_socket_server('tcp://' . $host . ':0',$errno,$error);
         if ($listener===false) { throw new RuntimeException('Cannot open test listener.'); }
         $listeners[]=$listener;
         $nodes[]=stream_socket_get_name($listener,false);
@@ -533,4 +533,78 @@ test('failed ASKING never submits the mutating script to the temporary owner', f
         $executor = new RedisSocketExecutor($nodes[0], cluster: true, clusterNodes: $nodes);
         expect(fn () => $executor->execute($script, ['{key}:a'], [], true))->toThrow(BackendFailureException::class);
     });
+});
+
+
+test('IPv6 MOVED and ASK normalize literal addresses without changing temporary ownership semantics', function (string $redirect, string $address): void {
+    $probe = @stream_socket_server('tcp://[::1]:0', $errno, $error);
+    if ($probe === false) {
+        test()->markTestSkipped('Requires IPv6 loopback.');
+    }
+    fclose($probe);
+    $script = 'return {"ok"}';
+    $command = ['EVALSHA', sha1($script), '1', '{ipv6}:a'];
+    $slot = \Componenta\RateLimiter\Redis\Internal\ClusterSlot::of('{ipv6}:a');
+    fakeRedisPair(static function ($listeners, $nodes) use ($command, $redirect, $address, $slot): void {
+        $seed = acceptClusterPeer($listeners[0]);
+        requireRedisCommand($seed, $command);
+        $port = substr($nodes[1], strrpos($nodes[1], ':') + 1);
+        $targetAddress = match ($address) {
+            'raw' => '::1:' . $port,
+            'expanded' => '0:0:0:0:0:0:0:1:' . $port,
+            'bracketed' => '[::1]:' . $port,
+            'empty' => ':' . $port,
+        };
+        fwrite($seed, "-{$redirect} {$slot} {$targetAddress}\r\n");
+        $target = acceptClusterPeer($listeners[1]);
+        if ($redirect === 'ASK') {
+            requireRedisCommand($target, ['ASKING']);
+            fwrite($target, "+OK\r\n");
+        }
+        requireRedisCommand($target, $command);
+        fwrite($target, "*1\r\n$2\r\nok\r\n");
+
+        $next = $redirect === 'MOVED' ? $target : $seed;
+        requireRedisCommand($next, $command);
+        fwrite($next, "*1\r\n$2\r\nok\r\n");
+        fclose($target);
+        fclose($seed);
+    }, static function ($nodes) use ($script): void {
+        $port = substr($nodes[1], strrpos($nodes[1], ':') + 1);
+        $executor = new RedisSocketExecutor($nodes[0], cluster: true,
+            clusterNodes: ['[0:0:0:0:0:0:0:1]:' . $port]);
+        expect($executor->execute($script, ['{ipv6}:a'], [], true))->toBe(['ok']);
+        expect($executor->execute($script, ['{ipv6}:a'], [], true))->toBe(['ok']);
+    }, '[::1]');
+})->with([
+    ['MOVED', 'raw'],
+    ['ASK', 'expanded'],
+    ['MOVED', 'empty'],
+    ['ASK', 'bracketed'],
+]);
+
+test('normalizing an IPv6 redirect does not expand the configured allowlist', function (): void {
+    $probe = @stream_socket_server('tcp://[::1]:0', $errno, $error);
+    if ($probe === false) {
+        test()->markTestSkipped('Requires IPv6 loopback.');
+    }
+    fclose($probe);
+    $script = 'return {"ok"}';
+    $command = ['EVALSHA', sha1($script), '1', '{ipv6}:a'];
+    $slot = \Componenta\RateLimiter\Redis\Internal\ClusterSlot::of('{ipv6}:a');
+    fakeRedisPair(static function ($listeners, $nodes) use ($command, $slot): void {
+        $seed = acceptClusterPeer($listeners[0]);
+        requireRedisCommand($seed, $command);
+        $port = substr($nodes[1], strrpos($nodes[1], ':') + 1);
+        fwrite($seed, "-MOVED {$slot} ::1:{$port}\r\n");
+        $read = [$listeners[1]];
+        $write = $except = null;
+        if (stream_select($read, $write, $except, 0, 200000) !== 0) {
+            throw new RuntimeException('Unlisted IPv6 endpoint was contacted.');
+        }
+        fclose($seed);
+    }, static function ($nodes) use ($script): void {
+        $executor = new RedisSocketExecutor($nodes[0], cluster: true);
+        expect(fn () => $executor->execute($script, ['{ipv6}:a'], [], true))->toThrow(BackendFailureException::class);
+    }, '[::1]');
 });

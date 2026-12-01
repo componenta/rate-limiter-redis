@@ -23,11 +23,12 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
     private array $slots = [];
     private bool $busy = false;
     private string $bootstrap;
+    private readonly string $seed;
     private readonly int $pid;
 
     /** @param array<array-key, mixed> $clusterNodes Advertised host:port endpoints, including possible failover primaries. */
     public function __construct(
-        private readonly string $seed = '127.0.0.1:6379',
+        string $seed = '127.0.0.1:6379',
         private readonly bool $cluster = false,
         array $clusterNodes = [],
         private readonly bool $tls = false,
@@ -60,13 +61,20 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
                 throw new \InvalidArgumentException('Redis TLS files must be readable local files.');
             }
         }
-        foreach ([$seed, ...$clusterNodes] as $node) {
-            if (!is_string($node) || !self::validNode($node)) {
+        $canonicalSeed = self::normalizeNode($seed);
+        if ($canonicalSeed === null) {
+            throw new \InvalidArgumentException('Invalid Redis endpoint.');
+        }
+        $this->seed = $canonicalSeed;
+        $this->allowed[$canonicalSeed] = true;
+        foreach ($clusterNodes as $node) {
+            $canonical = is_string($node) ? self::normalizeNode($node) : null;
+            if ($canonical === null) {
                 throw new \InvalidArgumentException('Invalid Redis endpoint.');
             }
-            $this->allowed[$node] = true;
+            $this->allowed[$canonical] = true;
         }
-        $this->bootstrap = $seed;
+        $this->bootstrap = $canonicalSeed;
         $pid = getmypid();
         if ($pid === false) {
             throw new \RuntimeException('Cannot determine Redis executor process identity.');
@@ -74,12 +82,42 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
         $this->pid = $pid;
     }
 
-    private static function validNode(string $node): bool
+    /** Convert a Redis endpoint to an exact allowlist/socket identity. */
+    private static function normalizeNode(string $node): ?string
     {
-        if (preg_match('/\A(?:[A-Za-z0-9.-]{1,253}|\[[0-9A-Fa-f:]{2,45}\]):([1-9][0-9]{0,4})\z/', $node, $parts) !== 1) {
-            return false;
+        $separator = strrpos($node, ':');
+        if ($separator === false) {
+            return null;
         }
-        return (int) $parts[1] <= 65535;
+        $host = substr($node, 0, $separator);
+        $port = substr($node, $separator + 1);
+        if (preg_match('/\A[1-9][0-9]{0,4}\z/', $port) !== 1 || (int) $port > 65535) {
+            return null;
+        }
+
+        // Redis emits an unbracketed IPv6 endpoint followed by a colon and
+        // port. PHP socket URIs require brackets. Normalize literal addresses
+        // by their 128-bit representation without DNS resolution or aliasing
+        // IPv4 addresses to IPv4-mapped IPv6 addresses.
+        if (str_starts_with($host, '[') && str_ends_with($host, ']')) {
+            $host = substr($host, 1, -1);
+            if (!str_contains($host, ':')) {
+                return null;
+            }
+        }
+        if (str_contains($host, ':')) {
+            if (preg_match('/\A[0-9A-Fa-f:.]{2,45}\z/', $host) !== 1) {
+                return null;
+            }
+            $packed = inet_pton($host);
+            if ($packed === false || strlen($packed) !== 16) {
+                return null;
+            }
+            $canonical = inet_ntop($packed);
+            return $canonical === false ? null : '[' . $canonical . ']:' . $port;
+        }
+
+        return preg_match('/\A[A-Za-z0-9.-]{1,253}\z/', $host) === 1 ? $host . ':' . $port : null;
     }
 
     /**
@@ -163,15 +201,17 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
                 }
                 if ($this->cluster && preg_match('/\A(MOVED|ASK) ([0-9]{1,5}) (\S+)\z/', $message, $parts) === 1) {
                     $target = $parts[3];
-                    if (str_starts_with($target, ':')) {
-                        // An empty advertised endpoint means the current host.
+                    if (strrpos($target, ':') === 0) {
+                        // Only ":port" means the current host. A literal
+                        // IPv6 address may itself begin with two colons.
                         $hostEnd = strrpos($node, ':');
                         if ($hostEnd === false) {
                             throw new BackendFailureException('Invalid Redis Cluster redirect.');
                         }
                         $target = substr($node, 0, $hostEnd) . $target;
                     }
-                    if ((int) $parts[2] !== $slot || !isset($this->allowed[$target]) || $redirects >= $this->maxRedirects) {
+                    $target = self::normalizeNode($target);
+                    if ($target === null || (int) $parts[2] !== $slot || !isset($this->allowed[$target]) || $redirects >= $this->maxRedirects) {
                         throw new BackendFailureException('Redis Cluster redirect rejected.');
                     }
                     ++$redirects;
