@@ -266,5 +266,158 @@ test('a refused connection cannot have committed a quota operation', function ()
     $endpoint=stream_socket_get_name($listener,false);
     fclose($listener);
     $executor=new RedisSocketExecutor($endpoint,connectTimeout:0.1);
-    expect(fn()=> $executor->execute('return {}',['key'],[],true))->toThrow(BackendFailureException::class);
+    // PHP's stream API emits a warning on an expected refusal, even when
+    // suppressed by the transport. Capture only that expected diagnostic;
+    // assert that no other warning was hidden.
+    $unexpected=[];
+    set_error_handler(static function(int $severity,string $message) use (&$unexpected):bool {
+        if ($severity!==E_WARNING || !str_starts_with($message,'stream_socket_client(): Unable to connect')) {
+            $unexpected[]=$message;
+        }
+        return true;
+    });
+    try {
+        expect(fn()=> $executor->execute('return {}',['key'],[],true))->toThrow(BackendFailureException::class);
+    } finally {
+        restore_error_handler();
+    }
+    expect($unexpected)->toBe([]);
 });
+
+
+/** Two isolated peers for deterministic cluster redirect failure paths. */
+function fakeRedisPair(callable $server,callable $client):void
+{
+    if (!function_exists('pcntl_fork')) {
+        test()->markTestSkipped('Requires pcntl.');
+    }
+    $listeners=[];
+    $nodes=[];
+    for ($i=0;$i<2;++$i) {
+        $listener=stream_socket_server('tcp://127.0.0.1:0',$errno,$error);
+        if ($listener===false) { throw new RuntimeException('Cannot open test listener.'); }
+        $listeners[]=$listener;
+        $nodes[]=stream_socket_get_name($listener,false);
+    }
+    $pid=pcntl_fork();
+    if ($pid===-1) {
+        foreach ($listeners as $listener) { fclose($listener); }
+        throw new RuntimeException('Cannot fork cluster fixture.');
+    }
+    if ($pid===0) {
+        try {
+            $server($listeners,$nodes);
+            foreach ($listeners as $listener) { fclose($listener); }
+            exit(0);
+        } catch(Throwable $e) {
+            fwrite(STDERR,$e->getMessage() . PHP_EOL);
+            exit(1);
+        }
+    }
+    foreach ($listeners as $listener) { fclose($listener); }
+    try { $client($nodes); }
+    finally {
+        pcntl_waitpid($pid,$status);
+        if (!pcntl_wifexited($status) || pcntl_wexitstatus($status)!==0) {
+            throw new RuntimeException('Fake Redis cluster peer assertion failed.');
+        }
+    }
+}
+
+function acceptClusterPeer($listener)
+{
+    $connection=stream_socket_accept($listener,3);
+    if ($connection===false) { throw new RuntimeException('Expected connection to cluster peer.'); }
+    stream_set_timeout($connection,3);
+    return $connection;
+}
+
+function requireRedisCommand($connection,array $expected):void
+{
+    if (readCommand($connection)!==$expected) {
+        throw new RuntimeException('Unexpected Redis command or routing order.');
+    }
+}
+
+test('empty-host MOVED is cached; a lost acknowledgement invalidates routing without replay', function ():void {
+    $script='return {"ok"}';
+    $command=['EVALSHA',sha1($script),'1','{key}:a'];
+    $slot=\Componenta\RateLimiter\Redis\Internal\ClusterSlot::of('{key}:a');
+    fakeRedisPair(static function($listeners,$nodes)use($command,$slot):void {
+        $seed=acceptClusterPeer($listeners[0]);
+        requireRedisCommand($seed,$command);
+        $port=substr($nodes[1],strrpos($nodes[1],':')+1);
+        fwrite($seed,"-MOVED {$slot} :{$port}\r\n");
+        $target=acceptClusterPeer($listeners[1]);
+        requireRedisCommand($target,$command);
+        fwrite($target,"*1\r\n$2\r\nok\r\n");
+        // The next command must use the cached target, not the seed.
+        requireRedisCommand($target,$command);
+        fwrite($target,"*1\r\n$2\r\nok\r\n");
+        // Lose the third acknowledgement after submission.
+        requireRedisCommand($target,$command);
+        fclose($target);
+        // Only a new independent operation may go back to the seed.
+        requireRedisCommand($seed,$command);
+        fwrite($seed,"*1\r\n$2\r\nok\r\n");
+        fclose($seed);
+    },static function($nodes)use($script):void {
+        $executor=new RedisSocketExecutor($nodes[0],cluster:true,clusterNodes:$nodes,commandTimeout:1.0);
+        expect($executor->execute($script,['{key}:a'],[],true))->toBe(['ok']);
+        expect($executor->execute($script,['{key}:a'],[],true))->toBe(['ok']);
+        expect(fn()=> $executor->execute($script,['{key}:a'],[],true))->toThrow(IndeterminateOperationException::class);
+        expect($executor->execute($script,['{key}:a'],[],true))->toBe(['ok']);
+    });
+});
+
+test('ASK and NOSCRIPT require ASKING before each redirected invocation and do not cache temporary ownership', function ():void {
+    $script='return {"ok"}';
+    $command=['EVALSHA',sha1($script),'1','{key}:a'];
+    $slot=\Componenta\RateLimiter\Redis\Internal\ClusterSlot::of('{key}:a');
+    fakeRedisPair(static function($listeners,$nodes)use($command,$script,$slot):void {
+        $seed=acceptClusterPeer($listeners[0]);
+        requireRedisCommand($seed,$command);
+        fwrite($seed,"-ASK {$slot} {$nodes[1]}\r\n");
+        $target=acceptClusterPeer($listeners[1]);
+        requireRedisCommand($target,['ASKING']);
+        fwrite($target,"+OK\r\n");
+        requireRedisCommand($target,$command);
+        fwrite($target,"-NOSCRIPT No matching script. Please use EVAL.\r\n");
+        requireRedisCommand($target,['ASKING']);
+        fwrite($target,"+OK\r\n");
+        requireRedisCommand($target,['EVAL',$script,'1','{key}:a']);
+        fwrite($target,"*1\r\n$2\r\nok\r\n");
+        requireRedisCommand($seed,$command);
+        fwrite($seed,"*1\r\n$2\r\nok\r\n");
+        fclose($target);
+        fclose($seed);
+    },static function($nodes)use($script):void {
+        $executor=new RedisSocketExecutor($nodes[0],cluster:true,clusterNodes:$nodes,commandTimeout:1.0);
+        expect($executor->execute($script,['{key}:a'],[],true))->toBe(['ok']);
+        expect($executor->execute($script,['{key}:a'],[],true))->toBe(['ok']);
+    });
+});
+
+test('cluster redirect target allowlist slot and redirect budget are enforced before connecting', function(string $scenario):void {
+    $script='return {"ok"}';
+    $command=['EVALSHA',sha1($script),'1','{key}:a'];
+    $slot=\Componenta\RateLimiter\Redis\Internal\ClusterSlot::of('{key}:a');
+    fakeRedisPair(static function($listeners,$nodes)use($command,$slot,$scenario):void {
+        $seed=acceptClusterPeer($listeners[0]);
+        requireRedisCommand($seed,$command);
+        $reported=$scenario==='wrong-slot' ? (($slot+1)%16384) : $slot;
+        fwrite($seed,"-MOVED {$reported} {$nodes[1]}\r\n");
+        // A rejected redirect must not attempt a connection to the target.
+        $read=[$listeners[1]];
+        $write=$except=null;
+        if (stream_select($read,$write,$except,0,200000)!==0) {
+            throw new RuntimeException('Rejected redirect nevertheless opened a connection.');
+        }
+        fclose($seed);
+    },static function($nodes)use($script,$scenario):void {
+        $executor=new RedisSocketExecutor($nodes[0],cluster:true,
+            clusterNodes:$scenario==='not-allowed'?[]:$nodes,
+            maxRedirects:$scenario==='budget'?0:5,commandTimeout:1.0);
+        expect(fn()=> $executor->execute($script,['{key}:a'],[],true))->toThrow(BackendFailureException::class);
+    });
+})->with(['not-allowed','wrong-slot','budget']);
