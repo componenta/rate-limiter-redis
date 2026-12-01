@@ -55,8 +55,11 @@ local function policy(a, f, c, p, q)
     else return nil end
     return {a=a, f=f, c=c, p=p, q=q, h=h}
 end
+local function sameParameters(a,b)
+    return a.a == b.a and a.c == b.c and a.p == b.p and a.q == b.q
+end
 local function samePolicy(a,b)
-    return a.a == b.a and a.f == b.f and a.c == b.c and a.p == b.p and a.q == b.q
+    return a.f == b.f and sameParameters(a,b)
 end
 local op = ARGV[1]
 local maxLog, maxRecord, maxBatch, maxHorizon, maxBatchLog = number(ARGV[2]), number(ARGV[3]), number(ARGV[4]), number(ARGV[5]), number(ARGV[6])
@@ -340,7 +343,11 @@ for i,key in ipairs(KEYS) do
     totalRead=totalRead+n
     totalLogRead=totalLogRead+count
     if s and not samePolicy(s.p,p) then
-        if s.p.f==p.f then return err("state") end
+        -- Format v1 and the core v1 policies have deterministic identities.
+        -- Equal fingerprints with different parameters, or equal parameters
+        -- with different fingerprints, cannot describe two valid v1 policies.
+        -- Both-different identities may still represent a genuine policy change.
+        if s.p.f==p.f or sameParameters(s.p,p) then return err("state") end
         return err("mismatch")
     end
     if op=="reset" then

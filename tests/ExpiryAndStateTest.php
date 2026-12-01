@@ -511,3 +511,81 @@ test('a sliding counter cannot have previous-window usage before its first bound
         $executor->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
     }
 });
+
+
+test('retained v1 policy identity and parameters must agree in both directions', function (): void {
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '') {
+        test()->markTestSkipped('Requires real Redis.');
+    }
+    require_once __DIR__ . '/Support/ControlledRedisClock.php';
+    $clock = new \Componenta\RateLimiter\Tests\TestClock();
+    $clock->ms = (int) (microtime(true) * 1000) + 600000;
+    $executor = new RedisSocketExecutor($endpoint);
+    $space = new RedisKeyspace('identity-invariant:' . bin2hex(random_bytes(12)));
+    $backend = new \Componenta\RateLimiter\Redis\RedisAtomicBackend(new ControlledRedisClock($executor, $clock), $space);
+    $key = BucketKey::from('invariants', 'identity');
+    $redisKey = $space->key($key);
+    $state = static fn (): array => $executor->execute(
+        'return {redis.call("GET",KEYS[1]),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}', [$redisKey], [], false,
+    );
+    $set = static function (string $raw, string $ttl) use ($executor, $redisKey): void {
+        expect($executor->execute(
+            'redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}', [$redisKey], [$raw, $ttl], true,
+        ))->toBe(['ok']);
+    };
+
+    $policies = [
+        [new FixedWindowPolicy(4, 1000), new FixedWindowPolicy(5, 1000)],
+        [new \Componenta\RateLimiter\Policy\SlidingWindowLogPolicy(4, 1000), new \Componenta\RateLimiter\Policy\SlidingWindowLogPolicy(5, 1000)],
+        [new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(4, 1000), new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(5, 1000)],
+        [new \Componenta\RateLimiter\Policy\TokenBucketPolicy(4, 1, 1000), new \Componenta\RateLimiter\Policy\TokenBucketPolicy(5, 1, 1000)],
+        [new \Componenta\RateLimiter\Policy\GcraPolicy(4, 1, 1000), new \Componenta\RateLimiter\Policy\GcraPolicy(5, 1, 1000)],
+    ];
+    $other = \Componenta\RateLimiter\RateLimitCharge::from('invariants', 'identity-other', new FixedWindowPolicy(3, 60000));
+    $otherKey = $space->key($other->key);
+    try {
+        expect($backend->consume($other->key, $other->policy, 1)->accepted)->toBeTrue();
+        foreach ($policies as [$policy, $replacement]) {
+            expect($backend->consume($key, $policy, 2)->accepted)->toBeTrue();
+            [$raw, $ttl] = $state();
+            $fields = explode('|', $raw);
+            foreach ([
+                [2 => $replacement->fingerprint], // Same parameters, different canonical fingerprint.
+                [3 => '5'],                      // Same fingerprint, different capacity.
+            ] as $changes) {
+                $corrupt = implode('|', array_replace($fields, $changes));
+                $set($corrupt, $ttl);
+                expect(fn () => $backend->inspect($key, $policy))->toThrow(InvalidStoredStateException::class);
+                expect(fn () => $backend->consume($key, $policy, 1))->toThrow(InvalidStoredStateException::class);
+                expect(fn () => $backend->reset($key, $policy))->toThrow(InvalidStoredStateException::class);
+                if (getenv('REDIS_ATOMIC') === '1') {
+                    // A valid first bucket must not be debited by the failed batch.
+                    expect(fn () => $backend->consumeMany(new \Componenta\RateLimiter\RateLimitBatch(
+                        $other, new \Componenta\RateLimiter\RateLimitCharge($key, $policy),
+                    )))->toThrow(InvalidStoredStateException::class);
+                    expect($backend->inspect($other->key, $other->policy)->remaining)->toBe(2);
+                }
+                expect($state())->toBe([$corrupt, $ttl]);
+            }
+
+            // Positive control: both fingerprint and parameters differ from
+            // the requested policy, but the original stored policy is intact.
+            $set($raw, $ttl);
+            expect($backend->inspect($key, $policy)->remaining)->toBe(2);
+            expect(fn () => $backend->inspect($key, $replacement))
+                ->toThrow(\Componenta\RateLimiter\Exception\PolicyMismatchException::class);
+            expect(fn () => $backend->consume($key, $replacement, 1))
+                ->toThrow(\Componenta\RateLimiter\Exception\PolicyMismatchException::class);
+            expect(fn () => $backend->reset($key, $replacement))
+                ->toThrow(\Componenta\RateLimiter\Exception\PolicyMismatchException::class);
+            expect($state())->toBe([$raw, $ttl]);
+            $clock->ms += $backend->inspect($key, $policy)->resetAfterMilliseconds;
+            expect($backend->inspect($key, $replacement)->remaining)->toBe(5);
+            expect($backend->consume($key, $replacement, 1)->accepted)->toBeTrue();
+            $backend->reset($key, $replacement);
+        }
+    } finally {
+        $executor->execute('return {tostring(redis.call("DEL",unpack(KEYS)))}', [$redisKey, $otherKey], [], true);
+    }
+});
