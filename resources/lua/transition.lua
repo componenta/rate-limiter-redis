@@ -95,14 +95,20 @@ local function decode(raw, logBudget)
     if not p or last == nil or not expiry or last > M-p.h or expiry <= last or expiry > last+p.h then
         return nil, "state"
     end
-    if not bounded(p) then return nil, "unsupported" end
+    -- Admission bounds apply to the requested policy, not the identity
+    -- of a historical record. A valid expired record is logically absent
+    -- even if its old policy exceeds the current configuration.
     local s = {p=p,last=last,expiry=expiry}
     local c, w = p.c, p.p
     if p.a == "log" then
         local entries, sum, prev = {}, 0, -1
+        local intrinsicLimit=math.min(c,w)
         for timestamp in fields do
             local count=#entries/2
-            if count>=maxLog then return nil, "state" end
+            if count>=intrinsicLimit then return nil, "state" end
+            -- Existing journals may have been written with a higher
+            -- per-policy admission limit. Bound actual decoding work by
+            -- the remaining aggregate budget, even for one bucket.
             if count>=logBudget then return nil, "capacity" end
             local cost=fields()
             local t,k = number(timestamp), number(cost)

@@ -764,3 +764,112 @@ test('exhausted read budget never examines an invalid journal suffix or changes 
         cleanLogBudget($transport, $space, $charges);
     }
 });
+
+
+test('retained old policies are checked against their own invariants before current-policy admission', function (): void {
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '') {
+        test()->markTestSkipped('Requires real Redis.');
+    }
+    $clock = new TestClock();
+    $clock->ms = (int) (microtime(true) * 1000) + 600000;
+    $transport = new RedisSocketExecutor($endpoint);
+    $executor = new ControlledRedisClock($transport, $clock);
+    $space = new RedisKeyspace('changed-bounds:' . bin2hex(random_bytes(12)), 'test');
+    $original = new RedisBackend($executor, $space, new RedisBackendOptions(maxLogEntries: 8));
+    $restricted = new RedisBackend($executor, $space, new RedisBackendOptions(
+        maxLogEntries: 2, maxRecoveryHorizonMilliseconds: 20, maxBatchLogEntries: 4,
+    ));
+    $replacement = new FixedWindowPolicy(3, 20);
+    $oldPolicies = [
+        new FixedWindowPolicy(4, 100),
+        new SlidingWindowLogPolicy(8, 100),
+        new SlidingWindowCounterPolicy(4, 100),
+        new TokenBucketPolicy(4, 1, 100),
+        new GcraPolicy(4, 1, 100),
+    ];
+    $charges = [];
+    try {
+        foreach ($oldPolicies as $index => $oldPolicy) {
+            $key = BucketKey::from('changed-bounds', (string) $index);
+            $charge = new RateLimitCharge($key, $oldPolicy);
+            $charges[] = $charge;
+            expect($original->consume($key, $oldPolicy, 1)->accepted)->toBeTrue();
+            if ($oldPolicy instanceof SlidingWindowLogPolicy) {
+                // Three actual entries exceed the new requested-policy
+                // bound of two, but fit the actual read budget of four.
+                ++$clock->ms;
+                expect($original->consume($key, $oldPolicy, 1)->accepted)->toBeTrue();
+                ++$clock->ms;
+                expect($original->consume($key, $oldPolicy, 1)->accepted)->toBeTrue();
+            }
+            $before = logBudgetState($transport, $space, [$charge]);
+            expect(fn () => $restricted->inspect($key, $oldPolicy))
+                ->toThrow(\Componenta\RateLimiter\Exception\UnsupportedPolicyException::class);
+            // The new policy is supported, but must not overwrite live
+            // quota merely because the old policy exceeds new options.
+            expect(fn () => $restricted->inspect($key, $replacement))
+                ->toThrow(\Componenta\RateLimiter\Exception\PolicyMismatchException::class);
+            expect(fn () => $restricted->consume($key, $replacement, 1))
+                ->toThrow(\Componenta\RateLimiter\Exception\PolicyMismatchException::class);
+            expect(fn () => $restricted->reset($key, $replacement))
+                ->toThrow(\Componenta\RateLimiter\Exception\PolicyMismatchException::class);
+            expect(logBudgetState($transport, $space, [$charge]))->toBe($before);
+
+            $clock->ms += $original->inspect($key, $oldPolicy)->resetAfterMilliseconds;
+            // Physical TTL is still in the future: only logical expiry
+            // made this record absent.
+            expect(logBudgetState($transport, $space, [$charge]))->toBe($before);
+            expect($restricted->inspect($key, $replacement)->remaining)->toBe(3);
+            $restricted->reset($key, $replacement);
+            expect(logBudgetState($transport, $space, [$charge]))->toBe($before);
+            expect($restricted->consume($key, $replacement, 1)->snapshot->remaining)->toBe(2);
+            $restricted->reset($key, $replacement);
+        }
+    } finally {
+        if ($charges !== []) {
+            cleanLogBudget($transport, $space, $charges);
+        }
+    }
+});
+
+test('historical log state beyond the actual read budget fails without discarding quota', function (): void {
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '') {
+        test()->markTestSkipped('Requires real Redis.');
+    }
+    $clock = new TestClock();
+    $clock->ms = (int) (microtime(true) * 1000) + 600000;
+    $transport = new RedisSocketExecutor($endpoint);
+    $executor = new ControlledRedisClock($transport, $clock);
+    $space = new RedisKeyspace('historical-log:' . bin2hex(random_bytes(12)));
+    $original = new RedisBackend($executor, $space, new RedisBackendOptions(maxLogEntries: 4));
+    $restricted = new RedisBackend($executor, $space, new RedisBackendOptions(maxLogEntries: 2, maxBatchLogEntries: 2));
+    $key = BucketKey::from('historical', 'a');
+    $old = new SlidingWindowLogPolicy(4, 100);
+    $replacement = new FixedWindowPolicy(3, 100);
+    $charges = [new RateLimitCharge($key, $old)];
+    try {
+        for ($i = 0; $i < 3; ++$i) {
+            expect($original->consume($key, $old, 1)->accepted)->toBeTrue();
+            ++$clock->ms;
+        }
+        $before = logBudgetState($transport, $space, $charges);
+        foreach ([0, 100] as $advance) {
+            $clock->ms += $advance;
+            expect(fn () => $restricted->inspect($key, $replacement))
+                ->toThrow(\Componenta\RateLimiter\Exception\BackendCapacityException::class);
+            expect(fn () => $restricted->consume($key, $replacement, 1))
+                ->toThrow(\Componenta\RateLimiter\Exception\BackendCapacityException::class);
+            expect(fn () => $restricted->reset($key, $replacement))
+                ->toThrow(\Componenta\RateLimiter\Exception\BackendCapacityException::class);
+            expect(logBudgetState($transport, $space, $charges))->toBe($before);
+        }
+        // A sufficiently provisioned reader can certify expiration.
+        expect($original->inspect($key, $replacement)->remaining)->toBe(3);
+        expect($original->consume($key, $replacement, 1)->accepted)->toBeTrue();
+        expect($restricted->inspect($key, $replacement)->remaining)->toBe(2);
+    } finally {
+        cleanLogBudget($transport, $space, $charges);
+    }
+});
