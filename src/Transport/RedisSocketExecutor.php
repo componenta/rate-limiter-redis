@@ -23,7 +23,7 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
     private array $slots = [];
     private bool $busy = false;
 
-    /** @param list<string> $clusterNodes Advertised host:port endpoints, including possible failover primaries. */
+    /** @param array<array-key, mixed> $clusterNodes Advertised host:port endpoints, including possible failover primaries. */
     public function __construct(
         private readonly string $seed = '127.0.0.1:6379',
         private readonly bool $cluster = false,
@@ -46,7 +46,7 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
             throw new \InvalidArgumentException('Invalid Redis transport configuration.');
         }
         foreach ([$seed, ...$clusterNodes] as $node) {
-            if (!self::validNode($node)) {
+            if (!is_string($node) || !self::validNode($node)) {
                 throw new \InvalidArgumentException('Invalid Redis endpoint.');
             }
             $this->allowed[$node] = true;
@@ -61,12 +61,19 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
         return (int) $parts[1] <= 65535;
     }
 
+    /**
+     * @param array<array-key, mixed> $keys
+     * @param array<array-key, mixed> $arguments
+     * @return list<mixed>
+     */
     public function execute(string $script, array $keys, array $arguments, bool $mutating): array
     {
         if ($this->busy) {
             throw new BackendFailureException('Redis executor is already executing an operation.');
         }
-        if ($keys === [] || !array_is_list($keys) || !array_is_list($arguments) || count($keys) > 128) {
+        $keys = self::strings($keys);
+        $arguments = self::strings($arguments);
+        if ($keys === [] || count($keys) > 128 || count($arguments) > 1024) {
             throw new \InvalidArgumentException('Invalid Redis script arguments.');
         }
         $slot = ClusterSlot::of($keys[0]);
@@ -156,6 +163,24 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
                 ? new IndeterminateOperationException('Unexpected Redis operation response; no automatic retry.')
                 : new BackendFailureException('Unexpected Redis inspection response.');
         }
+    }
+
+    /** @param array<array-key, mixed> $values
+     * @return list<string>
+     */
+    private static function strings(array $values): array
+    {
+        if (!array_is_list($values)) {
+            throw new \InvalidArgumentException('Expected an ordered Redis argument list.');
+        }
+        $result = [];
+        foreach ($values as $value) {
+            if (!is_string($value)) {
+                throw new \InvalidArgumentException('Redis arguments must be strings.');
+            }
+            $result[] = $value;
+        }
+        return $result;
     }
 
     private function connection(string $node): RespConnection

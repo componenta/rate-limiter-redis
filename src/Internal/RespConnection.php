@@ -77,9 +77,9 @@ final class RespConnection
     private function exact(int $length): string
     {
         $value = '';
-        while (strlen($value) < $length) {
+        while (($remaining = $length - strlen($value)) > 0) {
             $this->timeout();
-            $part = @fread($this->stream, $length - strlen($value));
+            $part = @fread($this->stream, $remaining);
             if ($part === false || $part === '') {
                 throw new \RuntimeException('Redis read failed.');
             }

@@ -12,7 +12,7 @@ interface RedisScriptExecutorInterface
     /**
      * @param non-empty-list<string> $keys
      * @param list<string> $arguments
-     * @return list<mixed>
+     * @return array<array-key, mixed> Raw response; the backend validates the wire shape.
      * @throws BackendFailureException when no mutation could have committed
      * @throws IndeterminateOperationException when a mutation may have committed
      */
