@@ -29,7 +29,8 @@
         "bench": "@php benchmarks/run.php",
         "test:mutation": "pest --mutate --everything",
         "stress": "@php benchmarks/stress.php",
-        "bench:large-log": "@php benchmarks/large-log.php"
+        "bench:large-log": "@php benchmarks/large-log.php",
+        "bench:interference": "@php benchmarks/interference.php"
     },
     "config": {
         "sort-packages": true,

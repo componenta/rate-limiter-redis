@@ -125,6 +125,7 @@ jobs:
       - run: composer test:coverage
       - run: composer bench
       - run: composer bench:large-log
+      - run: composer bench:interference
       - run: composer stress
         env:
           STRESS_ROUNDS: '30'
