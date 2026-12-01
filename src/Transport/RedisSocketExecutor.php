@@ -1,0 +1,207 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Componenta\RateLimiter\Redis\Transport;
+
+use Componenta\RateLimiter\Exception\{BackendCapacityException, BackendFailureException, IndeterminateOperationException, UnsupportedPolicyException};
+use Componenta\RateLimiter\Redis\Internal\{ClusterSlot, RedisError, RespConnection};
+use Componenta\RateLimiter\Redis\RedisScriptExecutorInterface;
+
+/**
+ * Primary-only, no automatic network retries. Reuses connections per process;
+ * never share a live instance across fork or concurrent/asynchronous calls.
+ * Cluster redirects are accepted only to explicitly configured endpoints.
+ */
+final class RedisSocketExecutor implements RedisScriptExecutorInterface
+{
+    /** @var array<string, true> */
+    private array $allowed = [];
+    /** @var array<string, RespConnection> */
+    private array $connections = [];
+    /** @var array<int, string> */
+    private array $slots = [];
+    private bool $busy = false;
+
+    /** @param list<string> $clusterNodes Advertised host:port endpoints, including possible failover primaries. */
+    public function __construct(
+        private readonly string $seed = '127.0.0.1:6379',
+        private readonly bool $cluster = false,
+        array $clusterNodes = [],
+        private readonly bool $tls = false,
+        private readonly ?string $username = null,
+        #[\SensitiveParameter] private readonly ?string $password = null,
+        private readonly float $connectTimeout = 1.0,
+        private readonly float $commandTimeout = 1.0,
+        private readonly int $maxRedirects = 5,
+    ) {
+        if (!array_is_list($clusterNodes) || count($clusterNodes) > 256
+            || (!$cluster && $clusterNodes !== [])
+            || !is_finite($connectTimeout) || $connectTimeout <= 0 || $connectTimeout > 60
+            || !is_finite($commandTimeout) || $commandTimeout <= 0 || $commandTimeout > 60
+            || $maxRedirects < 0 || $maxRedirects > 16
+            || ($username !== null && ($username === '' || $password === null))
+            || ($password !== null && ($password === '' || strlen($password) > 4096))
+            || ($username !== null && strlen($username) > 256)) {
+            throw new \InvalidArgumentException('Invalid Redis transport configuration.');
+        }
+        foreach ([$seed, ...$clusterNodes] as $node) {
+            if (!self::validNode($node)) {
+                throw new \InvalidArgumentException('Invalid Redis endpoint.');
+            }
+            $this->allowed[$node] = true;
+        }
+    }
+
+    private static function validNode(string $node): bool
+    {
+        if (preg_match('/\A(?:[A-Za-z0-9.-]{1,253}|\[[0-9A-Fa-f:]{2,45}\]):([1-9][0-9]{0,4})\z/', $node, $parts) !== 1) {
+            return false;
+        }
+        return (int) $parts[1] <= 65535;
+    }
+
+    public function execute(string $script, array $keys, array $arguments, bool $mutating): array
+    {
+        if ($this->busy) {
+            throw new BackendFailureException('Redis executor is already executing an operation.');
+        }
+        if ($keys === [] || !array_is_list($keys) || !array_is_list($arguments) || count($keys) > 128) {
+            throw new \InvalidArgumentException('Invalid Redis script arguments.');
+        }
+        $slot = ClusterSlot::of($keys[0]);
+        if ($this->cluster) {
+            foreach ($keys as $key) {
+                if (ClusterSlot::of($key) !== $slot) {
+                    throw new UnsupportedPolicyException('Atomic Redis Cluster operation requires a single hash slot.');
+                }
+            }
+        }
+        $this->busy = true;
+        try {
+            return $this->run($script, $keys, $arguments, $mutating, $slot);
+        } finally {
+            $this->busy = false;
+        }
+    }
+
+    /**
+     * @param non-empty-list<string> $keys
+     * @param list<string> $arguments
+     * @return list<mixed>
+     */
+    private function run(string $script, array $keys, array $arguments, bool $mutating, int $slot): array
+    {
+        $node = $this->cluster ? ($this->slots[$slot] ?? $this->seed) : $this->seed;
+        $redirects = 0;
+        $asking = false;
+        $sha = true;
+        $digest = sha1($script);
+        while (true) {
+            // Connection/authentication/ASKING have not submitted the mutation.
+            try {
+                $connection = $this->connection($node);
+                if ($asking && $connection->request(['ASKING']) !== 'OK') {
+                    throw new \RuntimeException('Redis ASKING failed.');
+                }
+            } catch (\Throwable) {
+                $this->discard($node);
+                throw new BackendFailureException('Cannot prepare Redis operation.');
+            }
+
+            try {
+                $reply = $connection->request([$sha ? 'EVALSHA' : 'EVAL', $sha ? $digest : $script,
+                    (string) count($keys), ...$keys, ...$arguments]);
+            } catch (\Throwable) {
+                $this->discard($node);
+                throw $mutating
+                    ? new IndeterminateOperationException('Redis operation may have committed; no automatic retry.')
+                    : new BackendFailureException('Redis inspection failed.');
+            }
+
+            if (is_array($reply) && array_is_list($reply)) {
+                return $reply;
+            }
+            if ($reply instanceof RedisError) {
+                $message = $reply->message;
+                // The trusted Lua script never returns a top-level error reply.
+                // NOSCRIPT is generated by EVALSHA before script execution.
+                if ($sha && str_starts_with($message, 'NOSCRIPT ')) {
+                    $sha = false;
+                    continue;
+                }
+                if ($this->cluster && preg_match('/\A(MOVED|ASK) ([0-9]{1,5}) (\S+)\z/', $message, $parts) === 1) {
+                    if ((int) $parts[2] !== $slot || !isset($this->allowed[$parts[3]]) || $redirects >= $this->maxRedirects) {
+                        throw new BackendFailureException('Redis Cluster redirect rejected.');
+                    }
+                    ++$redirects;
+                    $node = $parts[3];
+                    $asking = $parts[1] === 'ASK';
+                    $sha = true;
+                    if (!$asking) {
+                        $this->slots[$slot] = $node;
+                    }
+                    continue;
+                }
+                if (str_starts_with($message, 'CROSSSLOT ')) {
+                    throw new UnsupportedPolicyException('Redis rejected a cross-slot operation.');
+                }
+                if (str_starts_with($message, 'OOM ')) {
+                    throw new BackendCapacityException('Redis memory capacity exhausted.');
+                }
+                // Do not infer no-commit from an arbitrary script error.
+            }
+            $this->discard($node);
+            throw $mutating
+                ? new IndeterminateOperationException('Unexpected Redis operation response; no automatic retry.')
+                : new BackendFailureException('Unexpected Redis inspection response.');
+        }
+    }
+
+    private function connection(string $node): RespConnection
+    {
+        if (isset($this->connections[$node])) {
+            return $this->connections[$node];
+        }
+        $connection = new RespConnection(($this->tls ? 'tls://' : 'tcp://') . $node, $this->connectTimeout, $this->commandTimeout);
+        if ($this->password !== null) {
+            $auth = $this->username === null ? ['AUTH', $this->password] : ['AUTH', $this->username, $this->password];
+            if ($connection->request($auth) !== 'OK') {
+                $connection->close();
+                throw new \RuntimeException('Redis authentication failed.');
+            }
+        }
+        return $this->connections[$node] = $connection;
+    }
+
+    private function discard(string $node): void
+    {
+        if (isset($this->connections[$node])) {
+            $this->connections[$node]->close();
+            unset($this->connections[$node]);
+        }
+    }
+
+    public function close(): void
+    {
+        if ($this->busy) {
+            throw new \LogicException('Cannot close an active Redis executor.');
+        }
+        foreach (array_keys($this->connections) as $node) {
+            $this->discard($node);
+        }
+        $this->slots = [];
+    }
+
+    public function __serialize(): array
+    {
+        throw new \LogicException('Live Redis executor cannot be serialized.');
+    }
+
+    public function __unserialize(array $data): void
+    {
+        throw new \LogicException('Live Redis executor cannot be deserialized.');
+    }
+
+    private function __clone() {}
+}

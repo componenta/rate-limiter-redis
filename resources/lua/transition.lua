@@ -1,0 +1,299 @@
+-- One trusted entry point. All reads and planning precede the sole write.
+-- KEYS: ordered bucket keys. ARGV: operation, bounds, six strings per bucket.
+local M = 4503599627370495
+local function dec(n) return string.format("%.0f", n) end
+local function number(s)
+    if type(s) ~= "string" or #s > 16 or not string.match(s, "^%d+$")
+        or (#s > 1 and string.sub(s, 1, 1) == "0") then return nil end
+    local n = tonumber(s)
+    if not n or n < 0 or n > M or dec(n) ~= s then return nil end
+    return n
+end
+local function floorDiv(a, b)
+    local q = math.floor(a / b)
+    local product = q * b
+    if product > a then return q - 1 end
+    if a - product >= b then return q + 1 end
+    return q
+end
+local function ceilDiv(a, b)
+    local q = floorDiv(a, b)
+    return q + (a - q * b == 0 and 0 or 1)
+end
+local function err(code) return {"error", code} end
+local function positive(n) return n and n > 0 end
+local function fingerprint(s)
+    return type(s) == "string" and #s == 64 and string.match(s, "^[0-9a-f]+$")
+end
+local function policy(a, f, c, p, q)
+    if not fingerprint(f) or not positive(c) or not positive(p) or q == nil then return nil end
+    local h
+    if a == "fixed" or a == "log" then
+        if q ~= 0 then return nil end
+        h = p
+    elseif a == "counter" then
+        if q ~= 0 or p > floorDiv(M, 2) or c > floorDiv(M, p) then return nil end
+        h = 2 * p
+    elseif a == "token" or a == "gcra" then
+        if not positive(q) or c > floorDiv(M, q) then return nil end
+        h = ceilDiv(c * q, p)
+    else return nil end
+    return {a=a, f=f, c=c, p=p, q=q, h=h}
+end
+local function samePolicy(a,b)
+    return a.a == b.a and a.f == b.f and a.c == b.c and a.p == b.p and a.q == b.q
+end
+local op = ARGV[1]
+local maxLog, maxRecord, maxBatch, maxHorizon = number(ARGV[2]), number(ARGV[3]), number(ARGV[4]), number(ARGV[5])
+if not positive(maxLog) or maxLog > 8192 or not positive(maxRecord) or maxRecord < 512 or maxRecord > 1048576
+    or not positive(maxBatch) or maxBatch < maxRecord or maxBatch > 4194304 or not positive(maxHorizon)
+    or #KEYS < 1 or #KEYS > 128 or #ARGV ~= 5 + 6 * #KEYS
+    or (op ~= "consume" and op ~= "inspect" and op ~= "reset")
+    or (op ~= "consume" and #KEYS ~= 1) then return err("unsupported") end
+
+local time = redis.call("TIME")
+local seconds, micros = number(time[1]), tonumber(time[2])
+if seconds == nil or not micros or micros < 0 or micros >= 1000000
+    or seconds > floorDiv(M, 1000) then return err("clock") end
+local now = seconds * 1000 + math.floor(micros / 1000)
+if now > M then return err("clock") end
+
+local function bounded(p)
+    return p.h <= maxHorizon and (p.a ~= "log" or math.min(p.c,p.p) <= maxLog)
+end
+
+-- Canonical pipe-delimited string. Empty fields, extra fields, invalid numbers,
+-- inconsistent deadlines and impossible state are rejected before logical expiry.
+local function decode(raw)
+    local v = {}
+    for field in string.gmatch(raw .. "|", "([^|]*)|") do
+        if field == "" or #v >= 8 + 2 * maxLog + 3 then return nil, "state" end
+        v[#v+1] = field
+    end
+    if #v < 9 or v[1] ~= "1" then return nil, "state" end
+    local p = policy(v[2], v[3], number(v[4]), number(v[5]), number(v[6]))
+    local last, expiry = number(v[7]), number(v[8])
+    if not p or last == nil or not expiry or last > M-p.h or expiry <= last or expiry > last+p.h then
+        return nil, "state"
+    end
+    if not bounded(p) then return nil, "unsupported" end
+    local s = {p=p,last=last,expiry=expiry}
+    local c, w = p.c, p.p
+    if p.a == "fixed" then
+        if #v ~= 10 then return nil, "state" end
+        local start, used = number(v[9]), number(v[10])
+        if start == nil or start > last or not positive(used) or used > c or start+w ~= expiry then
+            return nil, "state"
+        end
+        s.start,s.used=start,used
+    elseif p.a == "log" then
+        if (#v-8)%2 ~= 0 or #v < 10 or (#v-8)/2 > maxLog then return nil, "state" end
+        local entries, sum, prev = {}, 0, -1
+        for i=9,#v,2 do
+            local t,k = number(v[i]), number(v[i+1])
+            if t == nil or t <= prev or t > last or last-t >= w or not positive(k) or k > c-sum then
+                return nil, "state"
+            end
+            entries[#entries+1]={t,k}
+            sum,prev=sum+k,t
+        end
+        if prev ~= last or expiry ~= last+w then return nil, "state" end
+        s.entries=entries
+    elseif p.a == "counter" then
+        if #v ~= 10 then return nil, "state" end
+        local prev,cur=number(v[9]),number(v[10])
+        local b=w-(last-floorDiv(last,w)*w)
+        if prev == nil or not positive(cur) or prev > c or cur > c
+            or prev*b > (c-cur)*w or expiry ~= last+b+w then return nil, "state" end
+        s.prev,s.cur=prev,cur
+    else
+        if #v ~= 9 then return nil, "state" end
+        local debt=number(v[9])
+        if not positive(debt) or debt > c*p.q or expiry ~= last+ceilDiv(debt,w) then return nil, "state" end
+        -- Both continuous algorithms use equivalent debt internally, but
+        -- policy identities remain distinct.
+        s.debt=debt
+    end
+    return s
+end
+
+local function encode(p, payload, expiry)
+    local fields={"1",p.a,p.f,dec(p.c),dec(p.p),dec(p.q),dec(now),dec(expiry)}
+    for _,v in ipairs(payload) do fields[#fields+1]=dec(v) end
+    return table.concat(fields,"|")
+end
+
+local function read(key, budget)
+    local n=redis.pcall("STRLEN",key)
+    if type(n)=="table" and n.err then
+        return nil, 0, string.sub(n.err,1,9)=="WRONGTYPE" and "state" or "backend"
+    end
+    if n > maxRecord then return nil,0,"state" end
+    if n > budget then return nil,0,"capacity" end
+    local raw=redis.pcall("GET",key)
+    if type(raw)=="table" and raw.err then return nil,0,"backend" end
+    if raw == false then return nil,0,nil end
+    if type(raw)~="string" or #raw~=n then return nil,0,"state" end
+    local s,e=decode(raw)
+    if not s then return nil,0,e end
+    local ttl=redis.pcall("PEXPIRETIME",key)
+    if type(ttl)=="table" and ttl.err then return nil,0,"backend" end
+    if type(ttl)~="number" or ttl<s.expiry or ttl>M then return nil,0,"state" end
+    if now < s.last then return nil,0,"clock" end
+    if now >= s.expiry then return nil,n,nil end
+    return s,n,nil
+end
+
+-- Return unchanged snapshot, retry delay and a planned post-acceptance
+-- snapshot/payload. Planning does not mutate Redis or the unchanged snapshot.
+local function plan(p,s,k)
+    local c,w=p.c,p.p
+    local rem,reset,retry,after,afterReset,payload
+    if p.a=="fixed" then
+        local start,used=now,0
+        if s then start,used=s.start,s.used end
+        rem=c-used
+        reset=used==0 and 0 or start+w-now
+        if k<=rem then
+            after,afterReset,payload=rem-k,start+w-now,{start,used+k}
+            retry=0
+        else retry=reset end
+    elseif p.a=="log" then
+        local entries,sum={},0
+        if s then
+            for _,e in ipairs(s.entries) do
+                if now-e[1]<w then entries[#entries+1]={e[1],e[2]}; sum=sum+e[2] end
+            end
+        end
+        rem=c-sum
+        reset=#entries==0 and 0 or entries[#entries][1]+w-now
+        if k<=rem then
+            local tail=entries[#entries]
+            if tail and tail[1]==now then tail[2]=tail[2]+k
+            else entries[#entries+1]={now,k} end
+            payload={}
+            for _,e in ipairs(entries) do
+                payload[#payload+1]=e[1]; payload[#payload+1]=e[2]
+            end
+            after,afterReset,retry=rem-k,w,0
+        else
+            local needed=k-rem
+            for _,e in ipairs(entries) do
+                if needed<=e[2] then retry=e[1]+w-now; break end
+                needed=needed-e[2]
+            end
+        end
+    elseif p.a=="counter" then
+        local window=floorDiv(now,w)
+        local b=w-(now-window*w)
+        local prev,cur=0,0
+        if s then
+            local shift=window-floorDiv(s.last,w)
+            if shift==0 then prev,cur=s.prev,s.cur
+            elseif shift==1 then prev=s.cur end
+        end
+        local free=(c-cur)*w-prev*b
+        rem=floorDiv(free,w)
+        reset=cur>0 and b+w or (prev>0 and b or 0)
+        local cost=k*w
+        if cost<=free then
+            after,afterReset,payload=floorDiv(free-cost,w),b+w,{prev,cur+k}
+            retry=0
+        else
+            local deficit=cost-free
+            if deficit<=prev*b then retry=ceilDiv(deficit,prev)
+            else retry=b+ceilDiv(deficit-prev*b,cur) end
+        end
+    else
+        local capacity=c*p.q
+        local debt=0
+        if s then
+            local elapsed=now-s.last
+            if elapsed<ceilDiv(s.debt,w) then debt=s.debt-elapsed*w end
+        end
+        local free=capacity-debt
+        rem,reset=floorDiv(free,p.q),ceilDiv(debt,w)
+        local cost=k*p.q
+        if cost<=free then
+            local newDebt=debt+cost
+            after,afterReset,payload=floorDiv(capacity-newDebt,p.q),ceilDiv(newDebt,w),{newDebt}
+            retry=0
+        else retry=ceilDiv(cost-free,w) end
+    end
+    return {rem=rem,reset=reset,retry=retry,after=after,afterReset=afterReset,payload=payload,p=p}
+end
+
+local requests, seen = {}, {}
+-- Validate every requested policy before reading any state.
+for i,key in ipairs(KEYS) do
+    if seen[key] then return err("unsupported") end
+    seen[key]=true
+    local j=6+(i-1)*6
+    local p=policy(ARGV[j],ARGV[j+1],number(ARGV[j+2]),number(ARGV[j+3]),number(ARGV[j+4]))
+    local k=number(ARGV[j+5])
+    if not p or not positive(k) or k>p.c or not bounded(p) then return err("unsupported") end
+    if now>M-p.h then return err("clock") end
+    requests[i]={p=p,k=k}
+end
+
+local plans,totalRead,maxRetry = {},0,0
+for i,key in ipairs(KEYS) do
+    local p,k=requests[i].p,requests[i].k
+    local s,n,e=read(key,maxBatch-totalRead)
+    if e then return err(e) end
+    totalRead=totalRead+n
+    if s and not samePolicy(s.p,p) then
+        if s.p.f==p.f then return err("state") end
+        return err("mismatch")
+    end
+    if op=="reset" then
+        if not s then return {"ok"} end
+        local result=redis.pcall("DEL",key)
+        if type(result)=="table" and result.err then return err("backend") end
+        return {"ok"}
+    end
+    local next=plan(p,s,k)
+    if op=="inspect" then return {"ok",dec(next.rem),dec(next.reset)} end
+    plans[i]=next
+    maxRetry=math.max(maxRetry,next.retry)
+end
+
+local accepted=maxRetry==0
+local response={"ok",accepted and "1" or "0",dec(maxRetry)}
+local writes,totalWrite,latest = {},0,0
+for i,p in ipairs(plans) do
+    if accepted then
+        local expiry=now+p.afterReset
+        local encoded=encode(p.p,p.payload,expiry)
+        if #encoded>maxRecord or #encoded>maxBatch-totalWrite then return err("capacity") end
+        if p.p.a=="log" and #p.payload/2>maxLog then return err("capacity") end
+        totalWrite=totalWrite+#encoded
+        latest=math.max(latest,expiry)
+        writes[#writes+1]=KEYS[i]; writes[#writes+1]=encoded
+        response[#response+1]=dec(p.after); response[#response+1]=dec(p.afterReset)
+    else
+        response[#response+1]=dec(p.rem); response[#response+1]=dec(p.reset)
+    end
+end
+if not accepted then return response end
+
+-- One final mutating command; never simulate rollback. Shared physical expiry
+-- is no earlier than each individual logical deadline in the encoded record.
+local result
+if #KEYS==1 then
+    result=redis.pcall("SET",writes[1],writes[2],"PXAT",dec(latest))
+else
+    local args={dec(#KEYS)}
+    for _,v in ipairs(writes) do args[#args+1]=v end
+    args[#args+1]="PXAT"; args[#args+1]=dec(latest)
+    result=redis.pcall("MSETEX",unpack(args))
+end
+if type(result)=="table" and result.err then
+    if string.sub(result.err,1,3)=="OOM" then return err("capacity") end
+    return err("backend")
+end
+if (#KEYS==1 and (type(result)~="table" or result.ok~="OK")) or (#KEYS>1 and result~=1) then
+    -- Unknown result cannot be certified as a no-commit error.
+    return err("indeterminate")
+end
+return response

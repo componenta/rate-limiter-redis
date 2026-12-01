@@ -1,0 +1,48 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Componenta\RateLimiter\Redis;
+
+use Componenta\RateLimiter\{BucketKey, RateLimitBackendInterface, RateLimitCharge, RateLimitResult, RateLimitSnapshot};
+use Componenta\RateLimiter\Policy\{FixedWindowPolicy, GcraPolicy, SlidingWindowCounterPolicy, SlidingWindowLogPolicy, TokenBucketPolicy};
+use Componenta\RateLimiter\Redis\Internal\Engine;
+
+final class RedisBackend implements RateLimitBackendInterface
+{
+    private readonly Engine $engine;
+
+    public function __construct(
+        RedisScriptExecutorInterface $executor,
+        RedisKeyspace $keyspace = new RedisKeyspace(),
+        RedisBackendOptions $options = new RedisBackendOptions(),
+    ) {
+        $this->engine = new Engine($executor, $keyspace, $options);
+    }
+
+    public function consume(BucketKey $key, FixedWindowPolicy|GcraPolicy|SlidingWindowCounterPolicy|SlidingWindowLogPolicy|TokenBucketPolicy $policy, int $cost): RateLimitResult
+    {
+        $result = $this->engine->consume([new RateLimitCharge($key, $policy, $cost)]);
+        return new RateLimitResult($result->accepted, $result->snapshots[0], $result->retryAfterMilliseconds);
+    }
+
+    public function inspect(BucketKey $key, FixedWindowPolicy|GcraPolicy|SlidingWindowCounterPolicy|SlidingWindowLogPolicy|TokenBucketPolicy $policy): RateLimitSnapshot
+    {
+        return $this->engine->inspect(new RateLimitCharge($key, $policy));
+    }
+
+    public function reset(BucketKey $key, FixedWindowPolicy|GcraPolicy|SlidingWindowCounterPolicy|SlidingWindowLogPolicy|TokenBucketPolicy $policy): void
+    {
+        $this->engine->reset(new RateLimitCharge($key, $policy));
+    }
+
+    public function __serialize(): array
+    {
+        throw new \LogicException('A live Redis backend cannot be serialized.');
+    }
+
+    public function __unserialize(array $data): void
+    {
+        throw new \LogicException('A live Redis backend cannot be deserialized.');
+    }
+}
