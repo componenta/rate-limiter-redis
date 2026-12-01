@@ -262,3 +262,31 @@ test('trusted certificates with a matching common name but missing or wrong type
             }, $listen);
     }
 })->with([STREAM_CRYPTO_METHOD_TLSv1_2_SERVER, STREAM_CRYPTO_METHOD_TLSv1_3_SERVER]);
+
+
+test('absolute DNS endpoint retains its resolver name but verifies the undotted certificate identity', function (int $protocol): void {
+    $dir = getenv('REDIS_TLS_FIXTURES');
+    if ($dir === false || $dir === '' || !function_exists('pcntl_fork')) {
+        test()->markTestSkipped('Requires generated certificate fixtures and pcntl.');
+    }
+    // The setup script maps both spellings to the loopback address in
+    // /etc/hosts. No dependency on an external DNS server.
+    $name = 'rl-absolute.test.';
+    expect(gethostbyname($name))->toBe('127.0.0.1');
+    foreach ([['absolute-dns', true], ['absolute-dns-wrong', false]] as [$file, $valid]) {
+        ipv6TlsPeer($dir . '/' . $file . '.crt', $dir . '/' . $file . '.key', $protocol, $valid,
+            static function (string $endpoint) use ($dir, $name, $valid): void {
+                $node = str_replace('127.0.0.1', $name, $endpoint);
+                $executor = new RedisSocketExecutor($node, tls: true, tlsCaFile: $dir . '/ca.crt',
+                    password: $valid ? null : 'test-only-password');
+                expect($executor->__debugInfo()['seed'])->toBe($node);
+                $call = static fn () => $executor->execute('return {"ok"}', ['ipv6-tls'], [], true);
+                if ($valid) {
+                    expect($call())->toBe(['ok']);
+                    $executor->close();
+                } else {
+                    expectTlsConnectionFailure($call);
+                }
+            }, '127.0.0.1');
+    }
+})->with([STREAM_CRYPTO_METHOD_TLSv1_2_SERVER, STREAM_CRYPTO_METHOD_TLSv1_3_SERVER]);

@@ -28,6 +28,12 @@ issue cn-dns localhost ''
 issue wrong-dns-san localhost 'DNS:wrong.invalid'
 issue ipv4 different.invalid 'IP:127.0.0.1'
 issue wildcard different.invalid 'DNS:*.cache.example'
+issue absolute-dns different.invalid 'DNS:rl-absolute.test'
+issue absolute-dns-wrong rl-absolute.test 'DNS:wrong.invalid'
+# Resolve the test-only absolute name locally, not through external DNS.
+printf '%s\n' '127.0.0.1 rl-absolute.test rl-absolute.test.' | sudo tee -a /etc/hosts >/dev/null
+getent ahostsv4 rl-absolute.test. | grep '127.0.0.1' >/dev/null
+
 issue mixed different.invalid 'DNS:redis.example,IP:127.0.0.1,IP:::1'
 openssl req -new -newkey rsa:2048 -nodes -subj '/CN=Rate limiter test' -keyout client.key -out client.csr
 printf 'extendedKeyUsage=clientAuth\n' > client.ext

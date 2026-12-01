@@ -24,6 +24,15 @@ final class RespConnection
                 throw new \RuntimeException('Invalid Redis TLS endpoint.');
             }
             $peerName = trim($matches[1], '[]');
+            // A root dot makes the socket's DNS lookup absolute, but is
+            // not part of the certificate's reference identity or SNI.
+            // Retain the original URI and allowlist entry unchanged.
+            if (str_ends_with($peerName, '.')) {
+                if (!DnsName::isUnambiguous($peerName)) {
+                    throw new \RuntimeException('Invalid Redis TLS DNS identity.');
+                }
+                $peerName = substr($peerName, 0, -1);
+            }
             // Keep native chain/name checks enabled. Explicit peer_name
             // also avoids PHP's bracketed IPv6 URI extraction problem.
             $ssl['crypto_method'] = STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT;

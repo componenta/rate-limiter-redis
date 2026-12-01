@@ -12,7 +12,9 @@ final class DnsName
         // Every label has 1..63 ASCII characters and starts and ends
         // with an alphanumeric character. PHP's FILTER_VALIDATE_DOMAIN
         // can accept a final label ending in a hyphen before the root dot.
-        if (strlen($name) > 253
+        // The optional presentation-format root dot is not an extra DNS
+        // label. A 253-byte name plus that dot is still a valid FQDN.
+        if (strlen($name) > (str_ends_with($name, '.') ? 254 : 253)
             || preg_match('/\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?\z/', $name) !== 1) {
             return false;
         }

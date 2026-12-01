@@ -559,3 +559,15 @@ test('valid literal and DNS hosts retain their exact configured identity', funct
     '127.0.0.1', '192.0.2.1', 'redis', 'redis-2', 'Redis.Example',
     '123.example', '0x7f.example', 'redis.example.', str_repeat('a',63) . '.example',
 ]);
+
+
+test('maximum DNS presentation length includes an optional root dot without weakening label limits', function (): void {
+    $maximum = implode('.', [str_repeat('a',63), str_repeat('b',63), str_repeat('c',63), str_repeat('d',61)]);
+    expect(strlen($maximum))->toBe(253);
+    foreach ([$maximum, $maximum . '.'] as $name) {
+        expect((new RedisSocketExecutor($name . ':6379'))->__debugInfo()['seed'])->toBe($name . ':6379');
+    }
+    foreach ([$maximum . 'd', $maximum . 'd.', $maximum . '..', str_repeat('x',64) . '.example'] as $name) {
+        expect(fn () => new RedisSocketExecutor($name . ':6379'))->toThrow(InvalidArgumentException::class);
+    }
+});

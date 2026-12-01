@@ -160,3 +160,17 @@ test('typed SAN checks agree on exported real OpenSSL certificates independently
         expect(TlsCertificateIdentity::matches($certificate, $identity))->toBe($expected);
     }
 });
+
+
+test('DNS SAN accepts the maximum legal name with or without the root dot', function (): void {
+    $maximum = implode('.', [str_repeat('a',63), str_repeat('b',63), str_repeat('c',63), str_repeat('d',61)]);
+    $relative = tlsDerCertificate(tlsDerSan(tlsDerField(0x82,$maximum)));
+    $absolute = tlsDerCertificate(tlsDerSan(tlsDerField(0x82,$maximum . '.')));
+    foreach ([$relative, $absolute] as $der) {
+        expect(TlsCertificateIdentity::matchesDer($der,$maximum))->toBeTrue();
+        expect(TlsCertificateIdentity::matchesDer($der,$maximum . '.'))->toBeTrue();
+        expect(TlsCertificateIdentity::matchesDer($der,$maximum . '..'))->toBeFalse();
+    }
+    $oversized = tlsDerCertificate(tlsDerSan(tlsDerField(0x82,$maximum . 'd')));
+    expect(TlsCertificateIdentity::matchesDer($oversized,$maximum . 'd'))->toBeFalse();
+});
