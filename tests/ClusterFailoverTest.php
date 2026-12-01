@@ -97,26 +97,43 @@ test('automatic cluster failover recovers a warm executor without replaying quot
         expect(fn () => $primary->request(['SHUTDOWN', 'NOSAVE', 'NOW']))->toThrow(RuntimeException::class);
         $primary->close();
 
-        // The original executor holds the old primary's live socket/slot
-        // mapping. Its first inspection must fail, not silently consult a
-        // replica or claim fresh quota.
-        expect(fn () => $backend->inspect($a->key, $a->policy))->toThrow(BackendFailureException::class);
-
-        // Read-only probes are separate caller operations, not automatic
-        // replay inside the transport. Wait for the elected owner to serve
-        // the slot with the same warm executor.
-        $deadline = hrtime(true) + 30_000_000_000;
-        do {
-            try {
-                $snapshot = $backend->inspect($a->key, $a->policy);
-                expect([$snapshot->remaining, $snapshot->resetAfterMilliseconds])->toBe([2, 60000]);
-                $recovered = true;
-                break;
-            } catch (BackendFailureException) {
-                usleep(100000);
+        // Expected network failures are injected by this fixture. Capture
+        // only diagnostics from contacting the deliberately stopped node;
+        // unexpected warnings still fail the test.
+        $unexpected = [];
+        set_error_handler(static function (int $severity, string $message) use (&$unexpected, $primaryNode): bool {
+            $expectedConnect = str_starts_with($message, 'stream_socket_client(): Unable to connect to tcp://' . $primaryNode . ' (');
+            $expectedIo = str_starts_with($message, 'fwrite(): Send of ') || str_starts_with($message, 'fread(): Recv failure');
+            if (!in_array($severity, [E_WARNING, E_NOTICE], true) || (!$expectedConnect && !$expectedIo)) {
+                $unexpected[] = $message;
             }
-        } while (hrtime(true) < $deadline);
-        expect($recovered)->toBeTrue();
+            return true;
+        });
+        try {
+            // The original executor holds the old primary's live socket/slot
+            // mapping. Its first inspection must fail, not silently consult a
+            // replica or claim fresh quota.
+            expect(fn () => $backend->inspect($a->key, $a->policy))->toThrow(BackendFailureException::class);
+
+            // Read-only probes are separate caller operations, not automatic
+            // replay inside the transport. Wait for the elected owner to serve
+            // the slot with the same warm executor.
+            $deadline = hrtime(true) + 30_000_000_000;
+            do {
+                try {
+                    $snapshot = $backend->inspect($a->key, $a->policy);
+                    expect([$snapshot->remaining, $snapshot->resetAfterMilliseconds])->toBe([2, 60000]);
+                    $recovered = true;
+                    break;
+                } catch (BackendFailureException) {
+                    usleep(100000);
+                }
+            } while (hrtime(true) < $deadline);
+            expect($recovered)->toBeTrue();
+        } finally {
+            restore_error_handler();
+        }
+        expect($unexpected)->toBe([]);
 
         // The promoted replica accepts reads without READONLY and retains
         // the same persisted state. Neither quota was replayed during recovery.

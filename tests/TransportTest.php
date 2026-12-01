@@ -72,7 +72,7 @@ function fakeRedis(callable $server, callable $client, float $timeout = 1.0, arr
     }
     fclose($listener);
     try {
-        $client(new RedisSocketExecutor($endpoint, commandTimeout: $timeout, ...$options));
+        $client(new RedisSocketExecutor($endpoint, ...(['commandTimeout' => $timeout] + $options)));
     } finally {
         pcntl_waitpid($pid,$status);
         if (!pcntl_wifexited($status) || pcntl_wexitstatus($status) !== 0) {
