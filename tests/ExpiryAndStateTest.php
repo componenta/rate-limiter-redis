@@ -215,3 +215,101 @@ test('oversized and binary-corrupt Redis records cannot be treated as unused quo
         $executor->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
     }
 });
+
+
+test('fixed window records must account for both the first and later accepted event', function (): void {
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '') {
+        test()->markTestSkipped('Requires real Redis.');
+    }
+    $executor = new RedisSocketExecutor($endpoint);
+    $space = new RedisKeyspace('fixed-invariant:' . bin2hex(random_bytes(12)));
+    $backend = new RedisBackend($executor,$space);
+    $policy = new FixedWindowPolicy(4,60000);
+    $key = BucketKey::from('invariants','fixed');
+    $redisKey = $space->key($key);
+    $state = static fn (): array => $executor->execute(
+        'return {redis.call("GET",KEYS[1]),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}',[$redisKey],[],false,
+    );
+    try {
+        expect($backend->consume($key,$policy,1)->accepted)->toBeTrue();
+        [$raw,$ttl] = $state();
+        $fields = explode('|',$raw);
+        // Keep the original deadline and start, but claim a second accepted
+        // timestamp with only a single unit of total usage. Set start one
+        // millisecond earlier than the observation (not a future clock).
+        $fields[8] = (string) ((int) $fields[6] - 1);
+        $fields[7] = (string) ((int) $fields[8] + $policy->windowMilliseconds);
+        $corrupt = implode('|',$fields);
+        $executor->execute('redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',[$redisKey],[$corrupt,$ttl],true);
+        expect(fn () => $backend->inspect($key,$policy))->toThrow(InvalidStoredStateException::class);
+        expect(fn () => $backend->consume($key,$policy,1))->toThrow(InvalidStoredStateException::class);
+        expect(fn () => $backend->reset($key,$policy))->toThrow(InvalidStoredStateException::class);
+        expect($state())->toBe([$corrupt,$ttl]);
+
+        // The same layout with two accepted units is structurally possible.
+        $fields[9] = '2';
+        $valid = implode('|',$fields);
+        $executor->execute('redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',[$redisKey],[$valid,$ttl],true);
+        expect($backend->inspect($key,$policy)->remaining)->toBe(2);
+    } finally {
+        $executor->execute('return {tostring(redis.call("DEL",KEYS[1]))}',[$redisKey],[],true);
+    }
+});
+
+test('continuous persisted debts must represent an accepted integer debit and compatible refill history', function (bool $gcra): void {
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '') {
+        test()->markTestSkipped('Requires real Redis.');
+    }
+    require_once __DIR__ . '/Support/ControlledRedisClock.php';
+    $clock = new \Componenta\RateLimiter\Tests\TestClock();
+    $clock->ms = (int) (microtime(true) * 1000) + 600000;
+    $executor = new RedisSocketExecutor($endpoint);
+    $space = new RedisKeyspace('debt-invariant:' . bin2hex(random_bytes(12)));
+    $backend = new RedisBackend(new ControlledRedisClock($executor,$clock),$space);
+    $key = BucketKey::from('invariants','continuous');
+    $redisKey = $space->key($key);
+    $state = static fn (): array => $executor->execute(
+        'return {redis.call("GET",KEYS[1]),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}',[$redisKey],[],false,
+    );
+    $policy = static fn (int $rate) => $gcra
+        ? new \Componenta\RateLimiter\Policy\GcraPolicy(4,$rate,100)
+        : new \Componenta\RateLimiter\Policy\TokenBucketPolicy(4,$rate,100);
+    try {
+        foreach ([6,400,401] as $rate) {
+            $p = $policy($rate);
+            expect($backend->consume($key,$p,2)->accepted)->toBeTrue();
+            [$raw,$ttl] = $state();
+            $fields = explode('|',$raw);
+            // All corrupt records use valid canonical integers, a valid
+            // fingerprint, a self-consistent logical deadline, and a
+            // physical deadline no earlier than the logical deadline.
+            // Neither timestamp regression nor expiration can explain
+            // rejection. These are specifically impossible stored debts.
+            $invalidDebts = $rate === 6 ? [2,99,101] : [1,101,150];
+            foreach ($invalidDebts as $debt) {
+                $invalid = $fields;
+                $invalid[8] = (string) $debt;
+                $invalid[7] = (string) ($clock->ms + intdiv($debt,$rate) + (int) ($debt%$rate !== 0));
+                $corrupt = implode('|',$invalid);
+                $executor->execute('redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',[$redisKey],[$corrupt,$ttl],true);
+                expect(fn () => $backend->inspect($key,$p))->toThrow(InvalidStoredStateException::class);
+                expect(fn () => $backend->consume($key,$p,1))->toThrow(InvalidStoredStateException::class);
+                expect(fn () => $backend->reset($key,$p))->toThrow(InvalidStoredStateException::class);
+                expect($state())->toBe([$corrupt,$ttl]);
+            }
+            $executor->execute('redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',[$redisKey],[$raw,$ttl],true);
+            expect($backend->inspect($key,$p)->remaining)->toBe(2);
+            ++$clock->ms;
+            // Rate 6 produces a nonintegral but valid persisted debt of
+            // 294; a rate at or above capacity fully recovers in one tick.
+            expect($backend->consume($key,$p,1)->accepted)->toBeTrue();
+            $remaining = $rate === 6 ? 1 : 3;
+            expect($backend->inspect($key,$p)->remaining)->toBe($remaining);
+            $backend->reset($key,$p);
+        }
+    } finally {
+        $executor->execute('return {tostring(redis.call("DEL",KEYS[1]))}',[$redisKey],[],true);
+    }
+})->with([false,true]);

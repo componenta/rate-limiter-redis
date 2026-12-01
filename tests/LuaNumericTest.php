@@ -71,3 +71,66 @@ LUA;
         expect($executor->execute($script,$key,[$bad,'1'],false))->toBe(['invalid']);
     }
 });
+
+
+test('Lua Euclidean remainder and gcd agree with PHP exact integer arithmetic at the supported ceiling', function (): void {
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '') {
+        test()->markTestSkipped('Requires real Redis Lua.');
+    }
+    $source = file_get_contents(__DIR__ . '/../resources/lua/transition.lua');
+    if ($source === false || ($end = strpos($source,'local op = ARGV[1]')) === false) {
+        throw new LogicException('Missing production Lua helper boundary.');
+    }
+    $script = substr($source,0,$end) . <<<'LUA'
+local results={}
+for i=1,#ARGV,2 do
+    local a,b=number(ARGV[i]),number(ARGV[i+1])
+    results[#results+1]=dec(remainder(a,b))
+    results[#results+1]=dec(gcd(a,b))
+end
+return results
+LUA;
+    $executor = new RedisSocketExecutor($endpoint);
+    $random = new Random\Randomizer(new Random\Engine\Mt19937(617785));
+    $m = 4503599627370495;
+    $arguments = $expected = [];
+    $key = ['gcd-test:' . bin2hex(random_bytes(8))];
+    $flush = static function () use ($executor,$script,$key,&$arguments,&$expected): void {
+        if ($arguments !== []) {
+            expect($executor->execute($script,$key,$arguments,false))->toBe($expected);
+            $arguments = $expected = [];
+        }
+    };
+    $add = static function (int $a,int $b) use (&$arguments,&$expected,$flush): void {
+        array_push($arguments,(string)$a,(string)$b);
+        $r = $a%$b;
+        $x=$a;
+        $y=$b;
+        while ($y !== 0) {
+            [$x,$y]=[$y,$x%$y];
+        }
+        array_push($expected,(string)$r,(string)$x);
+        if (count($arguments)===200) { $flush(); }
+    };
+    foreach ([1,2,3,7,65536,1000000007,$m-2,$m-1,$m] as $b) {
+        foreach ([0,1,$b-1,$b,min($b+1,$m),$m-1,$m] as $a) {
+            $add($a,$b);
+        }
+    }
+    // Consecutive Fibonacci values exercise the long Euclidean path.
+    $a=1;
+    $b=1;
+    while ($a+$b <= $m) {
+        $add($b,$a);
+        [$a,$b]=[$b,$a+$b];
+    }
+    for ($i=0;$i<4000;++$i) {
+        $add($random->getInt(0,$m),$random->getInt(1,$m));
+        $factor=$random->getInt(1,1000000000);
+        $a=$random->getInt(1,intdiv($m,$factor))*$factor;
+        $b=$random->getInt(1,intdiv($m,$factor))*$factor;
+        $add($a,$b);
+    }
+    $flush();
+});

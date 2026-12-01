@@ -24,6 +24,17 @@ local function ceilDiv(a, b)
     local q = floorDiv(a, b)
     return q + (a - q * b == 0 and 0 or 1)
 end
+-- Integer remainder through the same corrected division helper. All
+-- operands are within M; the product of the quotient and divisor is exact.
+local function remainder(a, b)
+    return a-floorDiv(a,b)*b
+end
+local function gcd(a, b)
+    while b~=0 do
+        a,b=b,remainder(a,b)
+    end
+    return a
+end
 local function err(code) return {"error", code} end
 local function positive(n) return n and n > 0 end
 local function fingerprint(s)
@@ -128,7 +139,8 @@ local function decode(raw, logBudget)
         local a=number(fields())
         if p.a == "fixed" then
             local start,used=a,number(fields())
-            if start == nil or start > last or not positive(used) or used > c or start+w ~= expiry then
+            if start == nil or start > last or not positive(used) or used > c or start+w ~= expiry
+                or (start<last and used<2) then
                 return nil, "state"
             end
             s.start,s.used=start,used
@@ -140,7 +152,15 @@ local function decode(raw, logBudget)
             s.prev,s.cur=prev,cur
         else
             local debt=a
-            if not positive(debt) or debt > c*p.q or expiry ~= last+ceilDiv(debt,w) then return nil, "state" end
+            -- Only accepted, positive-cost operations persist a new debt.
+            -- Every persisted value therefore covers at least one full
+            -- debit. Refills subtract integer multiples of the rate, and
+            -- saturation at zero preserves the common divisor invariant.
+            if not debt or debt < p.q or debt > c*p.q or expiry ~= last+ceilDiv(debt,w) then return nil, "state" end
+            -- Most freshly filled or integral debts need no Euclidean loop.
+            if remainder(debt,p.q)~=0 then
+                if w>=c*p.q or remainder(debt,gcd(w,p.q))~=0 then return nil, "state" end
+            end
             -- Both continuous algorithms use equivalent debt internally, but
             -- policy identities remain distinct.
             s.debt=debt
