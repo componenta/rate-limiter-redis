@@ -258,3 +258,48 @@ jobs:
           REDIS_PERSISTENCE_PHASE: verify
       - if: always()
         run: docker rm -fv rl-persistence || true
+
+  cluster-failover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      REDIS_FAILOVER_NODES: '127.0.0.1:7400,127.0.0.1:7401,127.0.0.1:7402,127.0.0.1:7403,127.0.0.1:7404,127.0.0.1:7405'
+      REDIS_TEST_ADMIN: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          tools: composer:v2
+      - name: Start Redis Cluster with three primaries and three replicas
+        run: |
+          set -euo pipefail
+          for port in $(seq 7400 7405); do
+            docker run -d --network host --name "rl-failover-$port" redis:8.4 redis-server \
+              --port "$port" --cluster-enabled yes --cluster-config-file nodes.conf \
+              --cluster-announce-ip 127.0.0.1 --cluster-announce-port "$port" \
+              --cluster-announce-bus-port "$((port+10000))" --cluster-node-timeout 2000 \
+              --appendonly no --save "" --repl-diskless-sync-delay 0 --maxmemory 128mb --maxmemory-policy noeviction
+          done
+          for port in $(seq 7400 7405); do
+            for attempt in $(seq 1 30); do
+              if docker exec "rl-failover-$port" redis-cli -p "$port" ping | grep -q PONG; then break; fi
+              sleep 1
+            done
+            docker exec "rl-failover-$port" redis-cli -p "$port" ping | grep -q PONG
+          done
+          docker exec rl-failover-7400 redis-cli --cluster create \
+            127.0.0.1:7400 127.0.0.1:7401 127.0.0.1:7402 \
+            127.0.0.1:7403 127.0.0.1:7404 127.0.0.1:7405 \
+            --cluster-replicas 1 --cluster-yes
+          for attempt in $(seq 1 30); do
+            if docker exec rl-failover-7400 redis-cli -p 7400 cluster info | grep -q 'cluster_state:ok'; then break; fi
+            sleep 1
+          done
+          docker exec rl-failover-7400 redis-cli -p 7400 cluster info | grep -q 'cluster_state:ok'
+      - run: composer config repositories.rate-limiter vcs https://github.com/componenta/rate-limiter.git
+      - run: composer install --no-interaction --prefer-dist
+      - run: composer test -- --filter=ClusterFailoverTest
+      - if: always()
+        run: |
+          for port in $(seq 7400 7405); do docker rm -fv "rl-failover-$port" || true; done
