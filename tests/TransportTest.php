@@ -204,3 +204,37 @@ test('lost actual Redis commit acknowledgement is never replayed', function (): 
         $backend->reset($key,$policy);
     }
 });
+
+
+test('RESP parser handles fragmented lines and bulk strings on a reused connection', function (): void {
+    fakeRedis(static function ($connection): void {
+        readCommand($connection);
+        foreach (["*2\r","\n$","2\r\n","o","k\r","\n$16\r\n","4503599627","370495\r\n"] as $fragment) {
+            fwrite($connection,$fragment);
+            usleep(1000);
+        }
+        readCommand($connection);
+        fwrite($connection,"*1\r\n$2\r\nok\r\n");
+    }, static function (RedisSocketExecutor $executor): void {
+        expect($executor->execute('return {}',['key'],[],true))->toBe(['ok','4503599627370495']);
+        expect($executor->execute('return {}',['key'],[],true))->toBe(['ok']);
+    });
+});
+
+test('unexpected trailing RESP data does not become a later successful mutation', function (): void {
+    fakeRedis(static function ($connection): void {
+        readCommand($connection);
+        fwrite($connection,"*1\r\n$2\r\nok\r\n*1\r\n$2\r\nok\r\n");
+    }, static function (RedisSocketExecutor $executor): void {
+        expect(fn()=> $executor->execute('return {}',['key'],[],true))->toThrow(IndeterminateOperationException::class);
+    });
+});
+
+test('oversized RESP line is rejected without trusting the mutation reply', function (): void {
+    fakeRedis(static function ($connection): void {
+        readCommand($connection);
+        @fwrite($connection,'+' . str_repeat('x',5000) . "\r\n");
+    }, static function (RedisSocketExecutor $executor): void {
+        expect(fn()=> $executor->execute('return {}',['key'],[],true))->toThrow(IndeterminateOperationException::class);
+    });
+});

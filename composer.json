@@ -24,7 +24,9 @@
     },
     "scripts": {
         "test": "pest",
-        "analyse": "phpstan analyse --no-progress"
+        "analyse": "phpstan analyse --no-progress",
+        "test:coverage": "pest --coverage",
+        "bench": "@php benchmarks/run.php"
     },
     "config": {
         "sort-packages": true,

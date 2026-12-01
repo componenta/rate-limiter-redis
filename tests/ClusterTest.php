@@ -64,3 +64,61 @@ test('real three-primary cluster routes across slots and shares same-slot atomic
         $single->reset($b->key,$b->policy);
     }
 });
+
+
+test('resharding uses ASK without caching a temporary owner and rejects split batches', function (): void {
+    $configured = getenv('REDIS_CLUSTER_NODES');
+    if ($configured === false || $configured === '' || getenv('REDIS_TEST_ADMIN') !== '1') {
+        test()->markTestSkipped('Requires a disposable three-node cluster with admin tests enabled.');
+    }
+    $nodes = explode(',', $configured);
+    $space = new RedisKeyspace('migration:' . bin2hex(random_bytes(8)), 'migration-test');
+    $policy = new FixedWindowPolicy(4,60000);
+    $a=RateLimitCharge::from('migration','a',$policy);
+    $b=RateLimitCharge::from('migration','b',$policy);
+    $slot=ClusterSlot::of($space->key($a->key));
+    $sourceIndex=$slot<=5460 ? 0 : ($slot<=10922 ? 1 : 2);
+    $destinationIndex=($sourceIndex+1)%3;
+    $sourceNode=$nodes[$sourceIndex];
+    $destinationNode=$nodes[$destinationIndex];
+    $source=new \Componenta\RateLimiter\Redis\Internal\RespConnection('tcp://' . $sourceNode,1.0,2.0);
+    $destination=new \Componenta\RateLimiter\Redis\Internal\RespConnection('tcp://' . $destinationNode,1.0,2.0);
+    $sourceId=$source->request(['CLUSTER','MYID']);
+    $destinationId=$destination->request(['CLUSTER','MYID']);
+    expect(is_string($sourceId) && strlen($sourceId)===40)->toBeTrue();
+    expect(is_string($destinationId) && strlen($destinationId)===40)->toBeTrue();
+    $executor=new RedisSocketExecutor($sourceNode, cluster:true, clusterNodes:$nodes);
+    $backend=new RedisAtomicBackend($executor,$space);
+    expect($backend->consume($a->key,$policy,1)->accepted)->toBeTrue();
+    expect($destination->request(['CLUSTER','SETSLOT',(string)$slot,'IMPORTING',$sourceId]))->toBe('OK');
+    expect($source->request(['CLUSTER','SETSLOT',(string)$slot,'MIGRATING',$destinationId]))->toBe('OK');
+
+    // With one present and one absent key, the cluster refuses a multi-key
+    // command while migration is active. No debit is permitted.
+    expect(fn()=> $backend->consumeMany(new RateLimitBatch($a,$b)))
+        ->toThrow(\Componenta\RateLimiter\Exception\BackendFailureException::class);
+    expect($backend->inspect($a->key,$policy)->remaining)->toBe(3);
+    // Missing key routes via ASK to destination; subsequent existing key
+    // must continue to be handled by the source, not a cached ASK owner.
+    expect($backend->consume($b->key,$policy,1)->accepted)->toBeTrue();
+    expect($backend->consume($a->key,$policy,1)->accepted)->toBeTrue();
+    expect($backend->inspect($a->key,$policy)->remaining)->toBe(2);
+    expect($backend->inspect($b->key,$policy)->remaining)->toBe(3);
+
+    $colon=strrpos($destinationNode,':');
+    $host=substr($destinationNode,0,$colon);
+    $port=substr($destinationNode,$colon+1);
+    expect($source->request(['MIGRATE',$host,$port,$space->key($a->key),'0','2000','REPLACE']))->toBe('OK');
+    foreach ([$destinationIndex,$sourceIndex,3-$destinationIndex-$sourceIndex] as $index) {
+        $admin=new \Componenta\RateLimiter\Redis\Internal\RespConnection('tcp://' . $nodes[$index],1.0,2.0);
+        expect($admin->request(['CLUSTER','SETSLOT',(string)$slot,'NODE',$destinationId]))->toBe('OK');
+    }
+    try {
+        expect($backend->consumeMany(new RateLimitBatch($a,$b))->accepted)->toBeTrue();
+        expect($backend->inspect($a->key,$policy)->remaining)->toBe(1);
+        expect($backend->inspect($b->key,$policy)->remaining)->toBe(2);
+    } finally {
+        $backend->reset($a->key,$policy);
+        $backend->reset($b->key,$policy);
+    }
+});

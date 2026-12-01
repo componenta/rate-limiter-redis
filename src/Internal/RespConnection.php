@@ -10,6 +10,7 @@ final class RespConnection
     /** @var resource */
     private $stream;
     private int $deadline = 0;
+    private string $buffer = '';
 
     public function __construct(string $uri, float $connectTimeout, private readonly float $commandTimeout)
     {
@@ -45,7 +46,11 @@ final class RespConnection
             }
             $offset += $sent;
         }
-        return $this->read(0);
+        $reply = $this->read(0);
+        if ($this->buffer !== '') {
+            throw new \RuntimeException('Unexpected trailing Redis reply data.');
+        }
+        return $reply;
     }
 
     private function timeout(): void
@@ -62,29 +67,42 @@ final class RespConnection
 
     private function line(): string
     {
-        // Read a bounded line without allowing a trickle of bytes to extend
-        // the overall command deadline.
-        $line = '';
-        while (strlen($line) < 4096) {
-            $line .= $this->exact(1);
-            if (str_ends_with($line, "\r\n")) {
-                return substr($line, 0, -2);
+        // Bounded packet buffering avoids per-byte socket timeout changes.
+        // Recompute the remaining deadline before every underlying read.
+        while (true) {
+            $end = strpos($this->buffer, "\r\n");
+            if ($end !== false) {
+                if ($end > 4094) {
+                    throw new \RuntimeException('Oversized Redis reply line.');
+                }
+                $line = substr($this->buffer, 0, $end);
+                $this->buffer = substr($this->buffer, $end + 2);
+                return $line;
             }
+            if (strlen($this->buffer) >= 4096) {
+                throw new \RuntimeException('Oversized Redis reply line.');
+            }
+            $this->readMore();
         }
-        throw new \RuntimeException('Oversized Redis reply line.');
+    }
+
+    private function readMore(): void
+    {
+        $this->timeout();
+        $part = @fread($this->stream, 4096);
+        if ($part === false || $part === '') {
+            throw new \RuntimeException('Redis read failed.');
+        }
+        $this->buffer .= $part;
     }
 
     private function exact(int $length): string
     {
-        $value = '';
-        while (($remaining = $length - strlen($value)) > 0) {
-            $this->timeout();
-            $part = @fread($this->stream, $remaining);
-            if ($part === false || $part === '') {
-                throw new \RuntimeException('Redis read failed.');
-            }
-            $value .= $part;
+        while (strlen($this->buffer) < $length) {
+            $this->readMore();
         }
+        $value = substr($this->buffer, 0, $length);
+        $this->buffer = substr($this->buffer, $length);
         return $value;
     }
 
