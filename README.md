@@ -21,7 +21,7 @@ $result = $limiter->consume('user:42', 3);
 
 All workers must use the same Redis primary/cluster, keyspace, policy and operational bounds. Reuse an executor within a synchronous process; do not share across fork or concurrent fiber calls. Configure credentials, TLS, finite connection/command timeouts and explicit cluster endpoints using constructor arguments. No credentials in keys. Use HMAC-derived subject identifiers when confidentiality matters.
 
-`RedisAtomicBackend` additionally implements `AtomicMultiBucketBackendInterface`. It shares the same representation as `RedisBackend`. Pass it to the core `CompositeRateLimiter`. Every charge is validated even after a quota denial; denial never debits any bucket. In Redis Cluster, use an explicit hash tag shared by all buckets participating in an atomic batch, e.g. `new RedisKeyspace('production:rl', 'auth')`. Enable `cluster: true` on the executor and explicitly allow every advertised node endpoint, including possible failover primaries. All batch keys must be in one slot; cross-slot batches are rejected. Co-location concentrates load. Do not vary the keyspace between single and composite operations.
+`RedisAtomicBackend` additionally implements `AtomicMultiBucketBackendInterface`. It shares the same representation as `RedisBackend`. Pass it to the core `CompositeRateLimiter`. Every charge is validated even after a quota denial; denial never debits any bucket. In Redis Cluster, use an explicit hash tag shared by all buckets participating in an atomic batch, e.g. `new RedisKeyspace('production:rl', 'auth')`. Enable `cluster: true` on the executor and explicitly allow every advertised node endpoint, including possible failover primaries. All batch keys must be in one slot; cross-slot batches are rejected. Co-location concentrates load. A failed connection invalidates its cached slot mappings and rotates a failed bootstrap endpoint for later independent operations; it never replays an indeterminate mutation. Do not vary the keyspace between single and composite operations.
 
 ## State and consistency
 
@@ -51,6 +51,6 @@ REDIS_ENDPOINT=127.0.0.1:6379 REDIS_ATOMIC=1 composer test
 composer analyse
 ```
 
-The real-Redis integration tests require a dedicated test instance and unique prefixes. Set REDIS_ATOMIC=1 only on Redis 8.4+. CI targets PHP 8.4/8.5 with Redis 7.4/8.4. Deterministic real-server conformance and differential tests use a test-only script with a controllable clock; the production script never accepts client timestamps. Fork-based concurrency and fake-server transport fault tests require pcntl. No test coverage or performance target is claimed without measurements.
+The real-Redis integration tests require a dedicated test instance and unique prefixes. Set REDIS_ATOMIC=1 only on Redis 8.4+. CI targets PHP 8.4/8.5 with Redis 7.4/8.4 plus a dedicated three-primary Redis 8.4 cluster job. Deterministic real-server conformance and differential tests use a test-only script with a controllable clock; the production script never accepts client timestamps. Fork-based concurrency and fake-server transport fault tests require pcntl. No test coverage or performance target is claimed without measurements.
 
 MIT.

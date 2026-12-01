@@ -22,6 +22,7 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
     /** @var array<int, string> */
     private array $slots = [];
     private bool $busy = false;
+    private string $bootstrap;
 
     /** @param array<array-key, mixed> $clusterNodes Advertised host:port endpoints, including possible failover primaries. */
     public function __construct(
@@ -51,6 +52,7 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
             }
             $this->allowed[$node] = true;
         }
+        $this->bootstrap = $seed;
     }
 
     private static function validNode(string $node): bool
@@ -99,7 +101,7 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
      */
     private function run(string $script, array $keys, array $arguments, bool $mutating, int $slot): array
     {
-        $node = $this->cluster ? ($this->slots[$slot] ?? $this->seed) : $this->seed;
+        $node = $this->cluster ? ($this->slots[$slot] ?? $this->bootstrap) : $this->seed;
         $redirects = 0;
         $asking = false;
         $sha = true;
@@ -138,11 +140,20 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
                     continue;
                 }
                 if ($this->cluster && preg_match('/\A(MOVED|ASK) ([0-9]{1,5}) (\S+)\z/', $message, $parts) === 1) {
-                    if ((int) $parts[2] !== $slot || !isset($this->allowed[$parts[3]]) || $redirects >= $this->maxRedirects) {
+                    $target = $parts[3];
+                    if (str_starts_with($target, ':')) {
+                        // An empty advertised endpoint means the current host.
+                        $hostEnd = strrpos($node, ':');
+                        if ($hostEnd === false) {
+                            throw new BackendFailureException('Invalid Redis Cluster redirect.');
+                        }
+                        $target = substr($node, 0, $hostEnd) . $target;
+                    }
+                    if ((int) $parts[2] !== $slot || !isset($this->allowed[$target]) || $redirects >= $this->maxRedirects) {
                         throw new BackendFailureException('Redis Cluster redirect rejected.');
                     }
                     ++$redirects;
-                    $node = $parts[3];
+                    $node = $target;
                     $asking = $parts[1] === 'ASK';
                     $sha = true;
                     if (!$asking) {
@@ -205,6 +216,20 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
             $this->connections[$node]->close();
             unset($this->connections[$node]);
         }
+        if ($this->cluster) {
+            // Recover on a subsequent independent operation, never replay a
+            // mutation that might have executed on the failed connection.
+            foreach ($this->slots as $slot => $owner) {
+                if ($owner === $node) {
+                    unset($this->slots[$slot]);
+                }
+            }
+            if ($this->bootstrap === $node) {
+                $nodes = array_keys($this->allowed);
+                $position = array_search($node, $nodes, true);
+                $this->bootstrap = $nodes[((int) $position + 1) % count($nodes)];
+            }
+        }
     }
 
     public function close(): void
@@ -216,6 +241,7 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
             $this->discard($node);
         }
         $this->slots = [];
+        $this->bootstrap = $this->seed;
     }
 
     /** @return array<array-key, mixed> */

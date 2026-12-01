@@ -30,3 +30,42 @@ jobs:
       - run: composer install --no-interaction --prefer-dist
       - run: composer test
       - run: composer analyse
+
+  cluster:
+    runs-on: ubuntu-latest
+    env:
+      REDIS_CLUSTER_NODES: '127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          tools: composer:v2
+      - name: Start three Redis 8.4 primaries
+        run: |
+          set -euo pipefail
+          for port in 7000 7001 7002; do
+            docker run --detach --network host --name "rl-redis-$port" redis:8.4 redis-server \
+              --port "$port" --cluster-enabled yes --cluster-config-file nodes.conf \
+              --cluster-announce-ip 127.0.0.1 --cluster-announce-port "$port" \
+              --cluster-announce-bus-port "$((port+10000))" --appendonly no --save "" \
+              --maxmemory 128mb --maxmemory-policy noeviction
+          done
+          for port in 7000 7001 7002; do
+            for attempt in $(seq 1 30); do
+              if docker exec "rl-redis-$port" redis-cli -p "$port" ping | grep -q PONG; then break; fi
+              sleep 1
+            done
+            docker exec "rl-redis-$port" redis-cli -p "$port" ping | grep -q PONG
+          done
+          docker exec rl-redis-7000 redis-cli --cluster create 127.0.0.1:7000 127.0.0.1:7001 127.0.0.1:7002 --cluster-yes
+          for attempt in $(seq 1 30); do
+            if docker exec rl-redis-7000 redis-cli -p 7000 cluster info | grep -q 'cluster_state:ok'; then break; fi
+            sleep 1
+          done
+          docker exec rl-redis-7000 redis-cli -p 7000 cluster info | grep -q 'cluster_state:ok'
+      - run: composer config repositories.rate-limiter vcs https://github.com/componenta/rate-limiter.git
+      - run: composer install --no-interaction --prefer-dist
+      - run: composer test -- --filter=ClusterTest
+      - if: always()
+        run: docker rm -f rl-redis-7000 rl-redis-7001 rl-redis-7002 || true
