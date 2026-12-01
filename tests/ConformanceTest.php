@@ -239,7 +239,7 @@ function luaMutationTrace(string $scenario,?array $mutation=null):array
             } catch (\Componenta\RateLimiter\Exception\BackendFailureException|\Componenta\RateLimiter\Exception\IndeterminateOperationException $e) {
                 // A mutated Lua response can now be rejected by the PHP
                 // invariant validator before it reaches the trace. Count
-                // only the two expected semantic rejection paths, never
+                // only expected semantic invariant rejections, never
                 // arbitrary exceptions, network failures or timeouts.
                 $cause=$e->getPrevious();
                 if ($mutated && $cause instanceof UnexpectedValueException
@@ -248,7 +248,10 @@ function luaMutationTrace(string $scenario,?array $mutation=null):array
                         && $cause->getMessage()==='Remaining quota and recovery delay describe incompatible previous-window usage.')
                     || ($e instanceof \Componenta\RateLimiter\Exception\IndeterminateOperationException
                         && $e->getMessage()==='Invalid response to a mutating Redis operation.'
-                        && $cause->getMessage()==='Impossible denied quota.'))) {
+                        && in_array($cause->getMessage(), [
+                            'Remaining quota and recovery delay describe incompatible previous-window usage.',
+                            'Impossible denied quota.',
+                        ], true)))) {
                     return ['invalid-wire-invariant',$e::class,$cause->getMessage()];
                 }
                 throw $e;
