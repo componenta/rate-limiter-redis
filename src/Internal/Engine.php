@@ -38,12 +38,19 @@ final class Engine
             $accepted = $response[1] === '1';
             $retry = self::integer($response[2]);
             $snapshots = [];
+            $maxDeniedReset = 0;
             foreach ($charges as $i => $charge) {
                 $snapshot = new RateLimitSnapshot($charge->policy->capacity, self::integer($response[3 + $i * 2]), self::integer($response[4 + $i * 2]));
                 if ($accepted && $snapshot->remaining > $snapshot->limit - $charge->cost) {
                     throw new \UnexpectedValueException('Impossible accepted quota.');
                 }
+                if (!$accepted && $snapshot->remaining < $charge->cost) {
+                    $maxDeniedReset = max($maxDeniedReset, $snapshot->resetAfterMilliseconds);
+                }
                 $snapshots[] = $snapshot;
+            }
+            if (!$accepted && ($maxDeniedReset === 0 || $retry > $maxDeniedReset)) {
+                throw new \UnexpectedValueException('Impossible denied quota.');
             }
             return new CompositeRateLimitResult($accepted, $snapshots, $retry);
         } catch (\Throwable $e) {
@@ -128,7 +135,15 @@ final class Engine
             throw new \InvalidArgumentException('Batch must contain distinct buckets.');
         }
         $mutating = $operation !== 'inspect';
-        $response = $this->executor->execute($this->script, $keys, $arguments, $mutating);
+        try {
+            $response = $this->executor->execute($this->script, $keys, $arguments, $mutating);
+        } catch (\Componenta\RateLimiter\Exception\RateLimiterExceptionInterface $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            throw $mutating
+                ? new IndeterminateOperationException('Unexpected executor failure; operation may have committed.', 0, $e)
+                : new BackendFailureException('Unexpected executor inspection failure.', 0, $e);
+        }
         if (!array_is_list($response)) {
             throw $mutating
                 ? new IndeterminateOperationException('Malformed Redis response.')

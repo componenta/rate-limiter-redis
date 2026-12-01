@@ -36,11 +36,13 @@ final class RedisBackend implements RateLimitBackendInterface
         $this->engine->reset(new RateLimitCharge($key, $policy));
     }
 
+    /** @return array<array-key, mixed> */
     public function __serialize(): array
     {
         throw new \LogicException('A live Redis backend cannot be serialized.');
     }
 
+    /** @param array<array-key, mixed> $data */
     public function __unserialize(array $data): void
     {
         throw new \LogicException('A live Redis backend cannot be deserialized.');

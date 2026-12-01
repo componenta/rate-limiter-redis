@@ -21,7 +21,10 @@ final class RespConnection
             throw new \RuntimeException('Redis connection failed.');
         }
         $this->stream = $stream;
-        stream_set_blocking($stream, true);
+        if (!stream_set_blocking($stream, true)) {
+            $this->close();
+            throw new \RuntimeException('Cannot configure Redis socket.');
+        }
     }
 
     /** @param non-empty-list<string> $command */
@@ -138,5 +141,5 @@ final class RespConnection
         $this->close();
     }
 
-    private function __clone() {}
+    private function __clone(): void {}
 }

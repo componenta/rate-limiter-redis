@@ -37,7 +37,7 @@ Default options: maxLogEntries=1024, maxRecordBytes=65536, maxBatchSize=128, max
 
 Normal denial is a result; infrastructure errors are exceptions from the core. Unexpected or lost mutating responses are indeterminate; do not blindly retry, including reset (which could erase subsequent consumption). No local fallback or automatic fail-open. The provided RESP2 transport retries only explicit NOSCRIPT (EVAL fallback) and bounded MOVED/ASK redirections to allowed endpoints; never retries a network error. Custom executors must meet the same contract. The initial transport uses PHP streams rather than PhpRedis to avoid hidden write retries; additional clients may implement the executor contract after verification.
 
-Use a dedicated Redis instance or isolated keyspace and `maxmemory-policy noeviction`. Configure Redis ACLs for EVAL/EVALSHA, TIME, STRLEN, GET, PEXPIRETIME, SET, DEL, MSETEX (batch), AUTH and ASKING (as needed). Use primary-only connections, TLS where appropriate, and restrict credentials/key patterns. An active quota removed externally, evicted, lost on restart or rolled back by failover cannot be reconstructed. Redis async replication is not a failover-proof linearizable store. Clock discipline is required; the adapter cannot detect arbitrary forward jumps or clock regression after physical state loss. Guaranteed all-or-nothing behavior is scoped to the healthy authoritative Redis primary and supported same-slot domain.
+Use a dedicated Redis instance or isolated keyspace, a finite positive `maxmemory` sized to the workload, and `maxmemory-policy noeviction`. Configure Redis ACLs for EVAL/EVALSHA, TIME, STRLEN, GET, PEXPIRETIME, SET, DEL, MSETEX (batch), AUTH and ASKING (as needed). Use primary-only connections, TLS where appropriate, and restrict credentials/key patterns. An active quota removed externally, evicted, lost on restart or rolled back by failover cannot be reconstructed. Redis async replication is not a failover-proof linearizable store. Clock discipline is required; the adapter cannot detect arbitrary forward jumps or clock regression after physical state loss. Guaranteed all-or-nothing behavior is scoped to the healthy authoritative Redis primary and supported same-slot domain.
 
 ## Development
 
@@ -51,6 +51,6 @@ REDIS_ENDPOINT=127.0.0.1:6379 REDIS_ATOMIC=1 composer test
 composer analyse
 ```
 
-The real-Redis integration tests require a dedicated test instance and unique prefixes. Set REDIS_ATOMIC=1 only on Redis 8.4+. CI targets PHP 8.4/8.5 with Redis 7.4/8.4. No test coverage or performance target is claimed without measurements.
+The real-Redis integration tests require a dedicated test instance and unique prefixes. Set REDIS_ATOMIC=1 only on Redis 8.4+. CI targets PHP 8.4/8.5 with Redis 7.4/8.4. Deterministic real-server conformance and differential tests use a test-only script with a controllable clock; the production script never accepts client timestamps. Fork-based concurrency and fake-server transport fault tests require pcntl. No test coverage or performance target is claimed without measurements.
 
 MIT.

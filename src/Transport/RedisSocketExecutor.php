@@ -193,15 +193,25 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
         $this->slots = [];
     }
 
+    /** @return array<array-key, mixed> */
     public function __serialize(): array
     {
         throw new \LogicException('Live Redis executor cannot be serialized.');
     }
 
+    /** @param array<array-key, mixed> $data */
     public function __unserialize(array $data): void
     {
         throw new \LogicException('Live Redis executor cannot be deserialized.');
     }
 
-    private function __clone() {}
+    /** @return array<string, mixed> */
+    public function __debugInfo(): array
+    {
+        return ['seed' => $this->seed, 'cluster' => $this->cluster, 'tls' => $this->tls,
+            'connectTimeout' => $this->connectTimeout, 'commandTimeout' => $this->commandTimeout,
+            'maxRedirects' => $this->maxRedirects, 'credentialsConfigured' => $this->password !== null];
+    }
+
+    private function __clone(): void {}
 }
