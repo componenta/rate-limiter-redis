@@ -36,6 +36,9 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
         private readonly float $connectTimeout = 1.0,
         private readonly float $commandTimeout = 1.0,
         private readonly int $maxRedirects = 5,
+        private readonly ?string $tlsCaFile = null,
+        private readonly ?string $tlsClientCertificate = null,
+        private readonly ?string $tlsClientKey = null,
     ) {
         if (!array_is_list($clusterNodes) || count($clusterNodes) > 256
             || (!$cluster && $clusterNodes !== [])
@@ -46,6 +49,16 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
             || ($password !== null && ($password === '' || strlen($password) > 4096))
             || ($username !== null && strlen($username) > 256)) {
             throw new \InvalidArgumentException('Invalid Redis transport configuration.');
+        }
+        if ((!$tls && ($tlsCaFile !== null || $tlsClientCertificate !== null || $tlsClientKey !== null))
+            || ($tls && !extension_loaded('openssl'))
+            || ($tlsClientKey !== null && $tlsClientCertificate === null)) {
+            throw new \InvalidArgumentException('Invalid Redis TLS configuration.');
+        }
+        foreach ([$tlsCaFile, $tlsClientCertificate, $tlsClientKey] as $file) {
+            if ($file !== null && (!is_file($file) || !is_readable($file))) {
+                throw new \InvalidArgumentException('Redis TLS files must be readable local files.');
+            }
         }
         foreach ([$seed, ...$clusterNodes] as $node) {
             if (!is_string($node) || !self::validNode($node)) {
@@ -218,7 +231,17 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
         if (isset($this->connections[$node])) {
             return $this->connections[$node];
         }
-        $connection = new RespConnection(($this->tls ? 'tls://' : 'tcp://') . $node, $this->connectTimeout, $this->commandTimeout);
+        $tlsOptions = [];
+        if ($this->tlsCaFile !== null) {
+            $tlsOptions['cafile'] = $this->tlsCaFile;
+        }
+        if ($this->tlsClientCertificate !== null) {
+            $tlsOptions['local_cert'] = $this->tlsClientCertificate;
+        }
+        if ($this->tlsClientKey !== null) {
+            $tlsOptions['local_pk'] = $this->tlsClientKey;
+        }
+        $connection = new RespConnection(($this->tls ? 'tls://' : 'tcp://') . $node, $this->connectTimeout, $this->commandTimeout, $tlsOptions);
         if ($this->password !== null) {
             $auth = $this->username === null ? ['AUTH', $this->password] : ['AUTH', $this->username, $this->password];
             if ($connection->request($auth) !== 'OK') {
@@ -283,7 +306,9 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
     {
         return ['seed' => $this->seed, 'cluster' => $this->cluster, 'tls' => $this->tls,
             'connectTimeout' => $this->connectTimeout, 'commandTimeout' => $this->commandTimeout,
-            'maxRedirects' => $this->maxRedirects, 'credentialsConfigured' => $this->password !== null];
+            'maxRedirects' => $this->maxRedirects, 'credentialsConfigured' => $this->password !== null,
+            'customCaConfigured' => $this->tlsCaFile !== null,
+            'clientCertificateConfigured' => $this->tlsClientCertificate !== null];
     }
 
     private function __clone(): void {}

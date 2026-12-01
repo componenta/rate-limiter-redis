@@ -124,3 +124,46 @@ jobs:
       - run: composer install --no-interaction --prefer-dist
       - run: composer test:coverage
       - run: composer bench
+
+  tls:
+    runs-on: ubuntu-latest
+    env:
+      REDIS_TLS_ENDPOINT: 'localhost:7200'
+      REDIS_TLS_FIXTURES: '${{ runner.temp }}/redis-tls'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          tools: composer:v2
+          extensions: openssl
+      - name: Generate ephemeral certificates and start mutual TLS Redis
+        run: |
+          set -euo pipefail
+          mkdir -p "$REDIS_TLS_FIXTURES"
+          cd "$REDIS_TLS_FIXTURES"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Redis test CA' -keyout ca.key -out ca.crt
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Untrusted test CA' -keyout other-ca.key -out other-ca.crt
+          openssl req -new -newkey rsa:2048 -nodes -subj '/CN=localhost' -keyout server.key -out server.csr
+          printf 'subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n' > server.ext
+          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 1 -extfile server.ext -out server.crt
+          openssl req -new -newkey rsa:2048 -nodes -subj '/CN=Rate limiter test' -keyout client.key -out client.csr
+          printf 'extendedKeyUsage=clientAuth\n' > client.ext
+          openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 1 -extfile client.ext -out client.crt
+          # Disposable fixture keys, not production credentials. Redis runs
+          # as an unprivileged user in the container.
+          chmod a+r server.key
+          docker run -d --network host --name rl-tls -v "$REDIS_TLS_FIXTURES:/certs:ro" redis:8.4 redis-server \
+            --port 0 --tls-port 7200 --tls-cert-file /certs/server.crt --tls-key-file /certs/server.key \
+            --tls-ca-cert-file /certs/ca.crt --tls-auth-clients yes --tls-protocols 'TLSv1.2 TLSv1.3' \
+            --appendonly no --save ""
+          for attempt in $(seq 1 30); do
+            if docker exec rl-tls redis-cli --tls --cacert /certs/ca.crt --cert /certs/client.crt --key /certs/client.key -h localhost -p 7200 ping | grep -q PONG; then break; fi
+            sleep 1
+          done
+          docker exec rl-tls redis-cli --tls --cacert /certs/ca.crt --cert /certs/client.crt --key /certs/client.key -h localhost -p 7200 ping | grep -q PONG
+      - run: composer config repositories.rate-limiter vcs https://github.com/componenta/rate-limiter.git
+      - run: composer install --no-interaction --prefer-dist
+      - run: composer test -- --filter=TlsTest
+      - if: always()
+        run: docker rm -f rl-tls || true

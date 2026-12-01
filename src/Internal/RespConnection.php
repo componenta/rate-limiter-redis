@@ -12,11 +12,18 @@ final class RespConnection
     private int $deadline = 0;
     private string $buffer = '';
 
-    public function __construct(string $uri, float $connectTimeout, private readonly float $commandTimeout)
+    /** @param array{cafile?: string, local_cert?: string, local_pk?: string} $tlsOptions */
+    public function __construct(string $uri, float $connectTimeout, private readonly float $commandTimeout, array $tlsOptions = [])
     {
-        $context = stream_context_create(['ssl' => [
+        $ssl = [
             'verify_peer' => true, 'verify_peer_name' => true, 'allow_self_signed' => false,
-        ]]);
+        ];
+        if (str_starts_with($uri, 'tls://')) {
+            // Keep identity validation enabled and exclude obsolete TLS versions.
+            $ssl['crypto_method'] = STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT;
+            $ssl += $tlsOptions;
+        }
+        $context = stream_context_create(['ssl' => $ssl]);
         $stream = @stream_socket_client($uri, $errno, $error, $connectTimeout, STREAM_CLIENT_CONNECT, $context);
         if ($stream === false) {
             throw new \RuntimeException('Redis connection failed.');
@@ -29,7 +36,7 @@ final class RespConnection
     }
 
     /** @param non-empty-list<string> $command */
-    public function request(array $command): mixed
+    public function request(#[\SensitiveParameter] array $command): mixed
     {
         $this->deadline = hrtime(true) + (int) ceil($this->commandTimeout * 1_000_000_000);
         $parts = ['*' . count($command) . "\r\n"];
