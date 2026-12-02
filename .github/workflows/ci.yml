@@ -115,6 +115,8 @@ jobs:
       REDIS_TEST_ADMIN: '1'
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.4'
@@ -126,6 +128,10 @@ jobs:
       - run: composer bench
       - run: composer bench:large-log
       - run: composer bench:interference
+      - name: Compare exact-log implementations on the same Redis instance
+        run: |
+          git show 340e809ed006005abe1736a47a281dbe2e7c4949:resources/lua/transition.lua > "$RUNNER_TEMP/rolling-log-baseline.lua"
+          BASELINE_LUA="$RUNNER_TEMP/rolling-log-baseline.lua" composer bench:compare-log
       - run: composer stress
         env:
           STRESS_ROUNDS: '30'

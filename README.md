@@ -55,4 +55,6 @@ The real-Redis integration tests require a dedicated test instance and unique pr
 
 Run `composer bench:interference` on a disposable standalone Redis 7+ instance to compare a lightweight fixed-window inspection without load and while an independent process continuously denies requests against a full 8192-entry rolling journal. It reports end-to-end p50/p95/p99/p999, the heavy-operation count and relative tail-latency changes. `INTERFERENCE_SAMPLES` controls the sample count per phase (1000–5000, default 2000). Both workloads verify quota, and the benchmark cleans up its own keys. Results are observations of shared-node interference, not a latency threshold or production guarantee.
 
+For a paired exact-log comparison, set `BASELINE_LUA` to a compatible earlier `transition.lua` and run `composer bench:compare-log` on the same disposable Redis instance. The benchmark fixes logical time, alternates script order, verifies each reply and the SHA-1/TTL of both persisted records against an independent reference, and reports p50/p95/p99 for 1024- and 8192-entry limits. `COMPARE_LOG_SAMPLES` defaults to 200 (50–1000). The quality CI job compares against the pre-optimization commit `340e809`; no environment-dependent speed threshold is enforced. Fixture setup and verification are excluded from timing.
+
 MIT.
