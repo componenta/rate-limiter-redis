@@ -291,7 +291,7 @@ final class Engine
     private function run(string $operation, array $charges): array
     {
         if (count($charges) > $this->options->maxBatchSize) {
-            throw new UnsupportedPolicyException('Batch size exceeds backend bound.');
+            throw new BackendCapacityException('Batch size exceeds backend bound.');
         }
 
         $keys = [];

@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 use Componenta\RateLimiter\{BucketKey, RateLimitBatch, RateLimitCharge};
-use Componenta\RateLimiter\Exception\{BackendFailureException, IndeterminateOperationException, PolicyMismatchException, UnsupportedPolicyException};
+use Componenta\RateLimiter\Exception\{BackendCapacityException, BackendFailureException, IndeterminateOperationException, PolicyMismatchException, UnsupportedPolicyException};
 use Componenta\RateLimiter\Policy\{FixedWindowPolicy, SlidingWindowLogPolicy};
 use Componenta\RateLimiter\Redis\{RedisAtomicBackend, RedisBackend, RedisBackendOptions, RedisKeyspace, RedisScriptExecutorInterface};
 use Componenta\RateLimiter\Redis\Internal\ClusterSlot;
@@ -99,9 +99,14 @@ test('batch and recovery horizon limits are enforced before invoking executor', 
     $backend=new RedisAtomicBackend($executor,options:new RedisBackendOptions(maxBatchSize:1,maxRecoveryHorizonMilliseconds:100));
     $a=RateLimitCharge::from('api','a',new FixedWindowPolicy(2,100));
     $b=RateLimitCharge::from('api','b',new FixedWindowPolicy(2,100));
-    expect(fn()=> $backend->consumeMany(new RateLimitBatch($a,$b)))->toThrow(UnsupportedPolicyException::class);
+    expect(fn()=> $backend->consumeMany(new RateLimitBatch($a,$b)))->toThrow(BackendCapacityException::class);
     expect(fn()=> $backend->inspect($a->key,new FixedWindowPolicy(2,101)))->toThrow(UnsupportedPolicyException::class);
     expect($executor->calls)->toBe([]);
+    $executor->reply = ['ok', '1', '0', '1', '100'];
+    $result = $backend->consumeMany(new RateLimitBatch($a));
+    expect($result->accepted)->toBeTrue()
+        ->and($result->snapshots[0]->remaining)->toBe(1)
+        ->and($executor->calls)->toHaveCount(1);
 });
 
 test('each defined server protocol error maps to the core exception', function (string $code,string $class): void {
