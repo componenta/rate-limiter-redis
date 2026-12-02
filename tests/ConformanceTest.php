@@ -1744,3 +1744,103 @@ test('different aligned windows share one actual Redis observation across repeat
         cleanLogBudget($transport, $space, $charges);
     }
 });
+
+
+test('real single counter observations remain valid at both feasible time boundaries', function (): void {
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '') {
+        test()->markTestSkipped('Requires real Redis.');
+    }
+    $m = 4503599627370495;
+    $transport = new RedisSocketExecutor($endpoint);
+    $space = new RedisKeyspace('phase-range-real:' . bin2hex(random_bytes(12)));
+    $options = new RedisBackendOptions(maxRecoveryHorizonMilliseconds: $m);
+
+    foreach ([intdiv($m, 2), 1000000000000000] as $i => $window) {
+        $clock = new TestClock();
+        $executor = new ControlledRedisClock($transport, $clock);
+        $redis = new RedisBackend($executor, $space, $options);
+        $memory = new InMemoryBackend($clock, 1, 1);
+        $policy = new SlidingWindowCounterPolicy(1, $window);
+        $key = BucketKey::from('phase-range-real', (string) $i);
+        $charge = new RateLimitCharge($key, $policy);
+        $maximum = $m - 2 * $window;
+        $first = $i === 0 ? 0 : $window - 1;
+        try {
+            // These huge recovery horizons keep physical TTLs safely in
+            // the future even when the controlled observation is near epoch.
+            $clock->ms = $first;
+            expect(serialize($redis->consume($key, $policy, 1)))
+                ->toBe(serialize($memory->consume($key, $policy, 1)));
+            $times = $i === 0
+                ? [0, 1]
+                : [$window, 2 * $window - 1, 2 * $window, $maximum];
+            foreach ($times as $now) {
+                $clock->ms = $now;
+                expect(serialize($redis->inspect($key, $policy)))
+                    ->toBe(serialize($memory->inspect($key, $policy)));
+                expect(serialize($redis->consume($key, $policy, 1)))
+                    ->toBe(serialize($memory->consume($key, $policy, 1)));
+            }
+            $before = logBudgetState($transport, $space, [$charge]);
+            $clock->ms = $maximum + 1;
+            expect(fn () => $redis->consume($key, $policy, 1))
+                ->toThrow(\Componenta\RateLimiter\Exception\ClockRegressionException::class);
+            expect(fn () => $redis->inspect($key, $policy))
+                ->toThrow(\Componenta\RateLimiter\Exception\ClockRegressionException::class);
+            expect(logBudgetState($transport, $space, [$charge]))->toBe($before);
+            $clock->ms = $maximum;
+            expect(serialize($redis->inspect($key, $policy)))
+                ->toBe(serialize($memory->inspect($key, $policy)));
+        } finally {
+            cleanLogBudget($transport, $space, [$charge]);
+        }
+    }
+});
+
+test('real atomic counter batch admits its exact largest shared horizon and rejects the next tick', function (): void {
+    if (getenv('REDIS_ATOMIC') !== '1') {
+        test()->markTestSkipped('Requires Redis 8.4+.');
+    }
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '') {
+        test()->markTestSkipped('Requires real Redis.');
+    }
+    $m = 4503599627370495;
+    $clock = new TestClock();
+    $transport = new RedisSocketExecutor($endpoint);
+    $space = new RedisKeyspace('phase-range-atomic:' . bin2hex(random_bytes(12)), 'test');
+    $redis = new RedisAtomicBackend(new ControlledRedisClock($transport, $clock), $space,
+        new RedisBackendOptions(maxRecoveryHorizonMilliseconds: $m));
+    $memory = new InMemoryBackend($clock, 3, 1);
+
+    // Use large coprime counter windows plus an even larger fixed horizon.
+    // The true upper bound must come from the entire request, not just
+    // the counters that expose an aligned phase.
+    $maximum = 2000000000123;
+    $a = RateLimitCharge::from('phase-range-atomic', 'a', new SlidingWindowCounterPolicy(2, 1000000000039));
+    $b = RateLimitCharge::from('phase-range-atomic', 'b', new SlidingWindowCounterPolicy(2, 1000000000061));
+    $c = RateLimitCharge::from('phase-range-atomic', 'c', new FixedWindowPolicy(1, $m - $maximum));
+    $charges = [$a, $b, $c];
+    try {
+        $clock->ms = $maximum;
+        foreach ([$charges, array_reverse($charges)] as $ordered) {
+            $batch = new RateLimitBatch(...$ordered);
+            $expected = $memory->consumeMany($batch);
+            $actual = $redis->consumeMany($batch);
+            expect(serialize($actual))->toBe(serialize($expected));
+        }
+        $before = logBudgetState($transport, $space, $charges);
+        $clock->ms = $maximum + 1;
+        expect(fn () => $redis->consumeMany(new RateLimitBatch(...$charges)))
+            ->toThrow(\Componenta\RateLimiter\Exception\ClockRegressionException::class);
+        expect(logBudgetState($transport, $space, $charges))->toBe($before);
+        $clock->ms = $maximum;
+        foreach ($charges as $charge) {
+            expect(serialize($redis->inspect($charge->key, $charge->policy)))
+                ->toBe(serialize($memory->inspect($charge->key, $charge->policy)));
+        }
+    } finally {
+        cleanLogBudget($transport, $space, $charges);
+    }
+});
