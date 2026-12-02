@@ -1020,3 +1020,51 @@ test('a malformed NOSCRIPT acknowledgement after an actual Redis debit is not re
         $backend->reset($key, $policy);
     }
 });
+
+
+test('RESP cursor preserves all fields across packet boundaries and rejects trailing data after a large response', function (bool $trailing): void {
+    // The maximum legal array with mixed bulk lengths, binary data and
+    // empty values spans many parser refills. Force CRLF splits as well.
+    $values = [];
+    $wire = "*259\r\n";
+    for ($i = 0; $i < 259; ++$i) {
+        $length = $i % 5 === 0 ? 256 : $i % 17;
+        $value = substr(str_repeat("a\r\n\0\xff", 52), 0, $length);
+        $values[] = $value;
+        $wire .= '$' . $length . "\r\n" . $value . "\r\n";
+    }
+    fakeRedis(static function ($connection) use ($wire, $trailing): void {
+        readCommand($connection);
+        // Keep the last complete frame and unsolicited suffix in one
+        // write, with earlier fields delivered in awkward-sized packets.
+        $last = strlen($wire) - 64;
+        for ($offset = 0; $offset < $last; $offset += $size) {
+            $size = min(4093, $last - $offset);
+            if (fwrite($connection, substr($wire, $offset, $size)) !== $size) {
+                throw new RuntimeException('Cannot deliver RESP fixture.');
+            }
+            usleep(1000);
+        }
+        $final = substr($wire, $last) . ($trailing ? "+unsolicited\r\n" : '');
+        if (fwrite($connection, $final) !== strlen($final)) {
+            throw new RuntimeException('Cannot deliver RESP suffix.');
+        }
+        if ($trailing) {
+            if (fread($connection, 1) !== '' || !feof($connection)) {
+                throw new RuntimeException('Unexpected buffered response was not rejected.');
+            }
+            return;
+        }
+        readCommand($connection);
+        fwrite($connection, "*1\r\n$2\r\nok\r\n");
+    }, static function (RedisSocketExecutor $executor) use ($values, $trailing): void {
+        $script = 'return {}';
+        if ($trailing) {
+            expect(fn () => $executor->execute($script, ['key'], [], true))
+                ->toThrow(IndeterminateOperationException::class);
+            return;
+        }
+        expect($executor->execute($script, ['key'], [], true))->toBe($values);
+        expect($executor->execute($script, ['key'], [], true))->toBe(['ok']);
+    });
+})->with([false, true]);

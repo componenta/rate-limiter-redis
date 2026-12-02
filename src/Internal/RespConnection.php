@@ -11,6 +11,7 @@ final class RespConnection
     private $stream;
     private int $deadline = 0;
     private string $buffer = '';
+    private int $offset = 0;
 
     /** @param array{cafile?: string, local_cert?: string, local_pk?: string} $tlsOptions */
     public function __construct(string $uri, float $connectTimeout, private readonly float $commandTimeout, array $tlsOptions = [])
@@ -86,9 +87,11 @@ final class RespConnection
         // than it returns to our parser. Do not trust a complete reply
         // (especially a replay-authorizing error) while either buffer
         // already contains additional bytes.
-        if ($this->buffer !== '' || stream_get_meta_data($this->stream)['unread_bytes'] > 0) {
+        if ($this->offset !== strlen($this->buffer) || stream_get_meta_data($this->stream)['unread_bytes'] > 0) {
             throw new \RuntimeException('Unexpected trailing Redis reply data.');
         }
+        $this->buffer = '';
+        $this->offset = 0;
         return $reply;
     }
 
@@ -109,22 +112,22 @@ final class RespConnection
         // Bounded packet buffering avoids per-byte socket timeout changes.
         // Recompute the remaining deadline before every underlying read.
         while (true) {
-            $end = strpos($this->buffer, "\r\n");
+            $end = strpos($this->buffer, "\r\n", $this->offset);
             if ($end !== false) {
-                if ($end > 4094) {
+                if ($end - $this->offset > 4094) {
                     throw new \RuntimeException('Oversized Redis reply line.');
                 }
-                $line = substr($this->buffer, 0, $end);
+                $line = substr($this->buffer, $this->offset, $end - $this->offset);
                 // A control line may contain neither CR nor LF before its
                 // terminator. In particular, never interpret a malformed
                 // error as a known pre-execution rejection such as NOSCRIPT.
                 if (strcspn($line, "\r\n") !== strlen($line)) {
                     throw new \RuntimeException('Malformed Redis reply line.');
                 }
-                $this->buffer = substr($this->buffer, $end + 2);
+                $this->offset = $end + 2;
                 return $line;
             }
-            if (strlen($this->buffer) >= 4096) {
+            if (strlen($this->buffer) - $this->offset >= 4096) {
                 throw new \RuntimeException('Oversized Redis reply line.');
             }
             $this->readMore();
@@ -138,17 +141,13 @@ final class RespConnection
         if ($part === false || $part === '') {
             throw new \RuntimeException('Redis read failed.');
         }
-        $this->buffer .= $part;
-    }
-
-    private function exact(int $length): string
-    {
-        while (strlen($this->buffer) < $length) {
-            $this->readMore();
+        // Compact only at a refill boundary, not for each parsed field.
+        // Keep the entire unread suffix, including a split CRLF terminator.
+        if ($this->offset !== 0) {
+            $this->buffer = substr($this->buffer, $this->offset);
+            $this->offset = 0;
         }
-        $value = substr($this->buffer, 0, $length);
-        $this->buffer = substr($this->buffer, $length);
-        return $value;
+        $this->buffer .= $part;
     }
 
     private function count(string $line, int $max): int
@@ -175,10 +174,14 @@ final class RespConnection
 
     private function bulk(int $length): string
     {
-        $value = $this->exact($length);
-        if ($this->exact(2) !== "\r\n") {
+        while (strlen($this->buffer) - $this->offset < $length + 2) {
+            $this->readMore();
+        }
+        if (substr_compare($this->buffer, "\r\n", $this->offset + $length, 2) !== 0) {
             throw new \RuntimeException('Invalid Redis bulk terminator.');
         }
+        $value = substr($this->buffer, $this->offset, $length);
+        $this->offset += $length + 2;
         return $value;
     }
 
