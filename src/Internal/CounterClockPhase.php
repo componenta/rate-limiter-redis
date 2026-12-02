@@ -15,9 +15,13 @@ final class CounterClockPhase
      *
      * @param array<int, int> $boundaries positive window => boundary in 1..window
      * @param int $maximumTime nonnegative, at most 2^52-1
+     * @param int $minimumTime nonnegative, at most 2^52-1
      */
-    public static function compatible(array $boundaries, int $maximumTime): bool
+    public static function compatible(array $boundaries, int $maximumTime, int $minimumTime = 0): bool
     {
+        if ($minimumTime > $maximumTime) {
+            return false;
+        }
         $time = 0;
         $period = 1;
         foreach ($boundaries as $window => $boundary) {
@@ -53,7 +57,17 @@ final class CounterClockPhase
             $time += $offset * $period;
             $period = $factor > intdiv($maximumTime, $period) ? 0 : $period * $factor;
         }
-        return true;
+        if ($time >= $minimumTime) {
+            return true;
+        }
+        if ($period === 0) {
+            return false;
+        }
+        // The least solution is too early. Determine whether a whole
+        // combined period fits before the upper bound without overflow.
+        $distance = $minimumTime - $time;
+        $steps = intdiv($distance, $period) + (int) ($distance % $period !== 0);
+        return $steps <= intdiv($maximumTime - $time, $period);
     }
 
     private static function gcd(int $a, int $b): int

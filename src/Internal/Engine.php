@@ -35,6 +35,7 @@ final class Engine
             $retry = self::integer($response[2]);
             $snapshots = [];
             $counterBoundaries = [];
+            $counterMinimumTime = 0;
             $maxRetry = 0;
             $minRetry = 0;
             foreach ($charges as $i => $charge) {
@@ -56,6 +57,11 @@ final class Engine
                         throw new \UnexpectedValueException('Counter snapshots disagree on the aligned window boundary.');
                     }
                     $counterBoundaries[$window] = $boundary;
+                    // Current usage can exist in the first aligned window;
+                    // previous-only usage requires at least one elapsed
+                    // window. In both cases this is the earliest instant
+                    // consistent with the reported nonempty recovery delay.
+                    $counterMinimumTime = max($counterMinimumTime, 2 * $window - $snapshot->resetAfterMilliseconds);
                 }
                 if ($accepted) {
                     if ($policy instanceof FixedWindowPolicy
@@ -82,15 +88,17 @@ final class Engine
                 }
                 $snapshots[] = $snapshot;
             }
-            // Different window durations still share one authoritative
-            // observation. Only a multi-duration nonempty counter batch
-            // needs the more general (bounded) congruence intersection.
-            if (count($counterBoundaries) > 1) {
+            // Different durations require a bounded congruence intersection.
+            // A single phase is already feasible at its earliest instant
+            // unless another requested horizon might exclude that instant.
+            // The configured horizon provides a cheap safe fast path.
+            if (count($counterBoundaries) > 1
+                || $counterMinimumTime > 4503599627370495 - $this->options->maxRecoveryHorizonMilliseconds) {
                 $maximumTime = 4503599627370495;
                 foreach ($charges as $charge) {
                     $maximumTime = min($maximumTime, 4503599627370495 - self::horizon($charge));
                 }
-                if (!CounterClockPhase::compatible($counterBoundaries, $maximumTime)) {
+                if (!CounterClockPhase::compatible($counterBoundaries, $maximumTime, $counterMinimumTime)) {
                     throw new \UnexpectedValueException('Counter snapshots admit no shared aligned observation within the time horizon.');
                 }
             }
@@ -139,16 +147,24 @@ final class Engine
     private static function snapshot(RateLimitCharge $charge, mixed $remaining, mixed $reset): RateLimitSnapshot
     {
         $snapshot = new RateLimitSnapshot($charge->policy->capacity, self::integer($remaining), self::integer($reset));
-        if ($snapshot->resetAfterMilliseconds > self::horizon($charge)) {
+        $horizon = self::horizon($charge);
+        if ($snapshot->resetAfterMilliseconds > $horizon) {
             throw new \UnexpectedValueException('Recovery delay exceeds policy horizon.');
         }
         $policy = $charge->policy;
         if ($policy instanceof TokenBucketPolicy || $policy instanceof GcraPolicy) {
             self::continuousDebtBounds($policy, $snapshot);
-        } elseif ($policy instanceof SlidingWindowCounterPolicy
-            && $snapshot->resetAfterMilliseconds > 0
-            && $snapshot->resetAfterMilliseconds <= $policy->windowMilliseconds) {
-            self::previousCounterBounds($policy, $snapshot);
+        } elseif ($policy instanceof SlidingWindowCounterPolicy && $snapshot->resetAfterMilliseconds > 0) {
+            // The Lua request is admitted only at now <= M - horizon.
+            // A nonempty counter's earliest possible observation is
+            // 2*window-reset, including a complete elapsed window for
+            // a previous-only snapshot. This also applies to inspection.
+            if ($horizon - $snapshot->resetAfterMilliseconds > 4503599627370495 - $horizon) {
+                throw new \UnexpectedValueException('Counter snapshot has no possible observation within the time horizon.');
+            }
+            if ($snapshot->resetAfterMilliseconds <= $policy->windowMilliseconds) {
+                self::previousCounterBounds($policy, $snapshot);
+            }
         }
         return $snapshot;
     }

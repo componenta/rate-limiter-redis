@@ -692,7 +692,9 @@ test('previous-window counter arithmetic is exact for large valid scaled capacit
     $executor = new RecordingExecutor();
     $backend = new RedisBackend($executor,options:new RedisBackendOptions(maxRecoveryHorizonMilliseconds:4503599627370495));
     $key = BucketKey::from('api','counter-wire-maximum');
-    $window=2000000000000000;
+    // A previous-window observation also requires now >= window,
+    // with now+2*window <= M. Use a large but reachable phase.
+    $window=1000000000000000;
     $boundary=intdiv($window,2)+1;
     $policy=new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(2,$window);
 
@@ -1165,4 +1167,127 @@ test('counter phase intersection remains exact when products and combined period
             expect(fn () => $backend->consumeMany(new RateLimitBatch($a, $b)))->toThrow(IndeterminateOperationException::class);
         }
     }
+});
+
+
+test('a single nonempty counter must have a possible observation before the numeric time ceiling', function (): void {
+    $m = 4503599627370495;
+    $window = intdiv($m, 2);
+    $horizon = 2 * $window;
+    $executor = new RecordingExecutor();
+    $backend = new RedisBackend($executor, options: new RedisBackendOptions(maxRecoveryHorizonMilliseconds: $m));
+    $policy = new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(1, $window);
+    $key = BucketKey::from('phase-range', 'single');
+
+    // Only now=0 and now=1 fit this policy's full recovery horizon.
+    // A previous-only record is impossible at either instant.
+    foreach ([$horizon, $horizon - 1, $horizon - 2, $window, 1] as $reset) {
+        $valid = $reset >= $horizon - 1;
+        $executor->reply = ['ok', '0', (string) $reset];
+        if ($valid) {
+            expect($backend->inspect($key, $policy)->resetAfterMilliseconds)->toBe($reset);
+        } else {
+            expect(fn () => $backend->inspect($key, $policy))->toThrow(BackendFailureException::class);
+        }
+        $executor->reply = ['ok', '1', '0', '0', (string) $reset];
+        if ($valid) {
+            expect($backend->consume($key, $policy, 1)->accepted)->toBeTrue();
+        } else {
+            expect(fn () => $backend->consume($key, $policy, 1))->toThrow(IndeterminateOperationException::class);
+        }
+        $executor->reply = ['ok', '0', (string) $reset, '0', (string) $reset];
+        if ($valid) {
+            expect($backend->consume($key, $policy, 1)->retryAfterMilliseconds)->toBe($reset);
+        } else {
+            expect(fn () => $backend->consume($key, $policy, 1))->toThrow(IndeterminateOperationException::class);
+        }
+    }
+
+    // An empty bucket has no observable phase and is possible at now=0.
+    $executor->reply = ['ok', '1', '0'];
+    expect($backend->inspect($key, $policy)->remaining)->toBe(1);
+});
+
+test('one counter phase must also fit the greatest horizon in a mixed atomic response', function (): void {
+    $m = 4503599627370495;
+    $executor = new RecordingExecutor();
+    $backend = new RedisAtomicBackend($executor, options: new RedisBackendOptions(maxRecoveryHorizonMilliseconds: $m));
+    $a = RateLimitCharge::from('phase-range', 'counter', new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(1, 100));
+    $b = RateLimitCharge::from('phase-range', 'fixed', new FixedWindowPolicy(1, $m - 20));
+    foreach ([180, 179] as $reset) {
+        $rows = [[$a, '0', (string) $reset], [$b, '0', (string) ($m - 20)]];
+        foreach ([$rows, array_reverse($rows)] as $ordered) {
+            $executor->reply = ['ok', '1', '0'];
+            foreach ($ordered as [, $remaining, $delay]) {
+                array_push($executor->reply, $remaining, $delay);
+            }
+            $batch = new RateLimitBatch(...array_column($ordered, 0));
+            if ($reset === 180) {
+                expect($backend->consumeMany($batch)->accepted)->toBeTrue();
+            } else {
+                expect(fn () => $backend->consumeMany($batch))->toThrow(IndeterminateOperationException::class);
+            }
+        }
+    }
+});
+
+test('previous-only snapshots require a common observation after their first window', function (): void {
+    $m = 4503599627370495;
+    $executor = new RecordingExecutor();
+    $backend = new RedisAtomicBackend($executor, options: new RedisBackendOptions(maxRecoveryHorizonMilliseconds: $m));
+    $a = RateLimitCharge::from('phase-range', 'previous', new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(1, 5));
+    $b = RateLimitCharge::from('phase-range', 'current', new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(1, 7));
+    foreach ([34, 35] as $maximum) {
+        $c = RateLimitCharge::from('phase-range', 'long', new FixedWindowPolicy(1, $m - $maximum));
+        // Both counters imply now=0 mod 35. A previous-only counter
+        // requires now>=5, so the first admissible solution is 35.
+        $rows = [[$a, '0', '5'], [$b, '0', '14'], [$c, '1', '0']];
+        foreach ([$rows, array_reverse($rows)] as $ordered) {
+            $executor->reply = ['ok', '0', '14'];
+            foreach ($ordered as [, $remaining, $reset]) {
+                array_push($executor->reply, $remaining, $reset);
+            }
+            $batch = new RateLimitBatch(...array_column($ordered, 0));
+            if ($maximum === 35) {
+                expect($backend->consumeMany($batch)->retryAfterMilliseconds)->toBe(14);
+            } else {
+                expect(fn () => $backend->consumeMany($batch))->toThrow(IndeterminateOperationException::class);
+            }
+        }
+    }
+});
+
+test('bounded phase intersection with lower limits agrees with direct enumeration', function (): void {
+    $cases = 0;
+    for ($a = 1; $a <= 8; ++$a) {
+        for ($b = $a + 1; $b <= 9; ++$b) {
+            for ($x = 1; $x <= $a; ++$x) {
+                for ($y = 1; $y <= $b; ++$y) {
+                    $bounds = [$a => $x, $b => $y];
+                    foreach ([[0,0], [1,1], [3,2], [4,7], [9,17], [31,31], [32,60], [20,100]] as [$min,$max]) {
+                        $possible = false;
+                        for ($now = $min; $now <= $max; ++$now) {
+                            if ($a - $now % $a === $x && $b - $now % $b === $y) {
+                                $possible = true;
+                                break;
+                            }
+                        }
+                        if (\Componenta\RateLimiter\Redis\Internal\CounterClockPhase::compatible($bounds, $max, $min) !== $possible
+                            || \Componenta\RateLimiter\Redis\Internal\CounterClockPhase::compatible(array_reverse($bounds, true), $max, $min) !== $possible) {
+                            throw new RuntimeException('Bounded phase interval diverged from finite enumeration.');
+                        }
+                        ++$cases;
+                    }
+                }
+            }
+        }
+    }
+    expect($cases)->toBe(6960);
+    $now = 4503599627370000;
+    $bounds = [];
+    foreach ([1000000000039, 1000000000061, 13] as $window) {
+        $bounds[$window] = $window - $now % $window;
+    }
+    expect(\Componenta\RateLimiter\Redis\Internal\CounterClockPhase::compatible($bounds, $now, $now))->toBeTrue();
+    expect(\Componenta\RateLimiter\Redis\Internal\CounterClockPhase::compatible($bounds, 4503599627370495, $now + 1))->toBeFalse();
 });
