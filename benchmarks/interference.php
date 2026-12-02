@@ -21,9 +21,17 @@ if ($samples === false) {
     throw new InvalidArgumentException('INTERFERENCE_SAMPLES must be in 1000..5000.');
 }
 
+$configuredEntries = getenv('INTERFERENCE_LOG_ENTRIES');
+$entries = $configuredEntries === false ? 8192 : filter_var($configuredEntries, FILTER_VALIDATE_INT, [
+    'options' => ['min_range' => 1, 'max_range' => 8192],
+]);
+if ($entries === false) {
+    throw new InvalidArgumentException('INTERFERENCE_LOG_ENTRIES must be in 1..8192.');
+}
+
 $space = new RedisKeyspace('bench-interference:' . bin2hex(random_bytes(12)));
-$options = new RedisBackendOptions(maxLogEntries: 8192, maxRecordBytes: 262144, maxBatchLogEntries: 8192);
-$log = new SlidingWindowLogPolicy(8192, 600000);
+$options = new RedisBackendOptions(maxLogEntries: $entries, maxRecordBytes: 262144, maxBatchLogEntries: $entries);
+$log = new SlidingWindowLogPolicy($entries, 600000);
 $fixed = new FixedWindowPolicy(1000, 600000);
 $heavyKey = BucketKey::from('interference', 'heavy');
 $probeKey = BucketKey::from('interference', 'probe');
@@ -146,7 +154,7 @@ try {
         throw new RuntimeException('Cannot seed the probe bucket.');
     }
     // Warm both clients, then sample the same probe with and without a
-    // concurrently running full 8192-entry exact-log denial workload.
+    // concurrently running full exact-log denial workload.
     $baseline = interferenceLatency($backend, $probeKey, $fixed, $samples);
     interferenceSignal($parent, 'G');
     interferenceAwait($parent, 'A');
@@ -167,7 +175,7 @@ try {
         throw new RuntimeException('Insufficient overlapping heavy work or unexpected quota.');
     }
 
-    printf("Interference: %d probe samples per phase, %d heavy denials, 8192-entry journal\n", $samples, (int) $report);
+    printf("Interference: %d probe samples per phase, %d heavy denials, %d-entry journal\n", $samples, (int) $report, $entries);
     foreach (['baseline' => $baseline, 'loaded' => $loaded] as $name => $values) {
         printf("%-8s p50=%.1f us p95=%.1f us p99=%.1f us p999=%.1f us\n", $name, ...$values);
     }

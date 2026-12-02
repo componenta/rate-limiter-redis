@@ -128,10 +128,19 @@ jobs:
       - run: composer bench
       - run: composer bench:large-log
       - run: composer bench:interference
+      - name: Measure exact-log interference across smaller resource profiles
+        run: |
+          for entries in 128 512 1024; do
+            INTERFERENCE_LOG_ENTRIES="$entries" INTERFERENCE_SAMPLES=1000 composer bench:interference
+          done
       - name: Compare exact-log implementations on the same Redis instance
         run: |
           git show 340e809ed006005abe1736a47a281dbe2e7c4949:resources/lua/transition.lua > "$RUNNER_TEMP/rolling-log-baseline.lua"
           BASELINE_LUA="$RUNNER_TEMP/rolling-log-baseline.lua" composer bench:compare-log
+      - name: Measure the incremental prefix-index optimization
+        run: |
+          git show 8409e12e3bd9b29accdde1beb2e405fefb1d6794:resources/lua/transition.lua > "$RUNNER_TEMP/rolling-log-before-prefix.lua"
+          BASELINE_LUA="$RUNNER_TEMP/rolling-log-before-prefix.lua" COMPARE_LOG_SAMPLES=100 composer bench:compare-log
       - run: composer stress
         env:
           STRESS_ROUNDS: '30'
