@@ -861,3 +861,59 @@ test('composite retry bounds include current-window counters and other denying b
         }
     }
 });
+
+
+test('accepted counter snapshots with equal windows must agree on their boundary', function (int $aReset, int $bReset, bool $valid): void {
+    $executor = new RecordingExecutor();
+    $backend = new RedisAtomicBackend($executor);
+    $a = RateLimitCharge::from('api', 'aligned-a', new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(4, 100));
+    $b = RateLimitCharge::from('api', 'aligned-b', new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(5, 100), 2);
+
+    foreach ([
+        [new RateLimitBatch($a, $b), ['ok', '1', '0', '3', (string) $aReset, '3', (string) $bReset]],
+        [new RateLimitBatch($b, $a), ['ok', '1', '0', '3', (string) $bReset, '3', (string) $aReset]],
+    ] as [$batch, $reply]) {
+        $executor->reply = $reply;
+        if ($valid) {
+            $result = $backend->consumeMany($batch);
+            expect($result->accepted)->toBeTrue()
+                ->and(array_map(static fn ($s) => (string) $s->resetAfterMilliseconds, $result->snapshots))
+                ->toBe([$reply[4], $reply[6]]);
+        } else {
+            expect(fn () => $backend->consumeMany($batch))->toThrow(IndeterminateOperationException::class);
+        }
+    }
+})->with([
+    [101, 101, true], [180, 180, true], [200, 200, true],
+    [180, 179, false], [101, 102, false], [200, 199, false],
+]);
+
+test('denied counter snapshots compare both current and previous windows without assigning a phase to empty counters', function (int $aReset, int $bRemaining, int $bReset, int $bWindow, bool $valid): void {
+    $executor = new RecordingExecutor();
+    $backend = new RedisAtomicBackend($executor);
+    $a = RateLimitCharge::from('api', 'denied-aligned-a', new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(4, 100), 4);
+    $b = RateLimitCharge::from('api', 'denied-aligned-b', new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(5, $bWindow), 2);
+
+    foreach ([
+        [new RateLimitBatch($a, $b), ['ok', '0', (string) $aReset, '2', (string) $aReset, (string) $bRemaining, (string) $bReset]],
+        [new RateLimitBatch($b, $a), ['ok', '0', (string) $aReset, (string) $bRemaining, (string) $bReset, '2', (string) $aReset]],
+    ] as [$batch, $reply]) {
+        $executor->reply = $reply;
+        if ($valid) {
+            $result = $backend->consumeMany($batch);
+            expect($result->accepted)->toBeFalse()
+                ->and($result->retryAfterMilliseconds)->toBe($aReset);
+        } else {
+            expect(fn () => $backend->consumeMany($batch))->toThrow(IndeterminateOperationException::class);
+        }
+    }
+})->with([
+    [80, 3, 180, 100, true],  // Previous vs current usage.
+    [80, 3, 179, 100, false],
+    [180, 3, 80, 100, true],  // Current vs previous usage.
+    [180, 3, 79, 100, false],
+    [80, 3, 80, 100, true],   // Both previous-only.
+    [80, 3, 79, 100, false],
+    [80, 5, 0, 100, true],    // An empty bucket has no observable phase.
+    [80, 3, 80, 50, true],    // Different window durations.
+]);

@@ -1159,3 +1159,34 @@ test('historical record byte admission is independent of structural validity and
         cleanLogBudget($transport,$space,$charges);
     }
 });
+
+
+test('atomic counter snapshots observe the same aligned boundary across window rollover', function (): void {
+    [$backend, $clock, $transport, $space] = logBudgetFixture(1024, 4096);
+    $a = RateLimitCharge::from('aligned', 'a', new SlidingWindowCounterPolicy(4, 100), 4);
+    $b = RateLimitCharge::from('aligned', 'b', new SlidingWindowCounterPolicy(5, 100), 2);
+    $charges = [$a, $b];
+
+    try {
+        $clock->ms += (100 - $clock->ms % 100) % 100;
+        expect($backend->consume($a->key, $a->policy, 2)->accepted)->toBeTrue();
+        $clock->ms += 120;
+        expect($backend->consume($b->key, $b->policy, 2)->accepted)->toBeTrue();
+
+        $before = logBudgetState($transport, $space, $charges);
+        $result = $backend->consumeMany(new RateLimitBatch($a, $b));
+        expect($result->accepted)->toBeFalse()
+            ->and($result->retryAfterMilliseconds)->toBe(80)
+            ->and(array_map(static fn ($s) => [$s->remaining, $s->resetAfterMilliseconds], $result->snapshots))
+            ->toBe([[2, 80], [3, 180]]);
+        expect(logBudgetState($transport, $space, $charges))->toBe($before);
+
+        $clock->ms += 80;
+        $result = $backend->consumeMany(new RateLimitBatch($a, $b));
+        expect($result->accepted)->toBeTrue()
+            ->and(array_map(static fn ($s) => [$s->remaining, $s->resetAfterMilliseconds], $result->snapshots))
+            ->toBe([[0, 200], [1, 200]]);
+    } finally {
+        cleanLogBudget($transport, $space, $charges);
+    }
+});

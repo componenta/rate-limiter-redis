@@ -38,6 +38,7 @@ final class Engine
             $accepted = $response[1] === '1';
             $retry = self::integer($response[2]);
             $snapshots = [];
+            $counterBoundaries = [];
             $maxRetry = 0;
             $minRetry = 0;
             foreach ($charges as $i => $charge) {
@@ -46,6 +47,20 @@ final class Engine
                     throw new \UnexpectedValueException('Impossible accepted quota.');
                 }
                 $policy = $charge->policy;
+                if ($policy instanceof SlidingWindowCounterPolicy && $snapshot->resetAfterMilliseconds > 0) {
+                    // Aligned counters with equal windows observe the same
+                    // boundary in an atomic response, even if one has only
+                    // previous-window usage. Empty counters expose no phase.
+                    $window = $policy->windowMilliseconds;
+                    $boundary = $snapshot->resetAfterMilliseconds;
+                    if ($boundary > $window) {
+                        $boundary -= $window;
+                    }
+                    if (isset($counterBoundaries[$window]) && $counterBoundaries[$window] !== $boundary) {
+                        throw new \UnexpectedValueException('Counter snapshots disagree on the aligned window boundary.');
+                    }
+                    $counterBoundaries[$window] = $boundary;
+                }
                 if ($accepted) {
                     if ($policy instanceof FixedWindowPolicy
                         && $snapshot->remaining === $snapshot->limit - $charge->cost
