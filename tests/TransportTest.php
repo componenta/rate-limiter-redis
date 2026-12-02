@@ -97,6 +97,38 @@ test('NOSCRIPT triggers one EVAL and normal success, not a second debit', functi
     });
 });
 
+test('script digest reuse preserves exact script identity and bounds retained source bytes', function (): void {
+    $a = 'return {"a"}';
+    $b = 'return {"b"}';
+    $atLimit = str_pad($a, 65536, ' ');
+    $overLimit = $atLimit . ' ';
+    $scripts = [$a, $a, $b, $b, $atLimit, $overLimit, $atLimit, $a];
+
+    fakeRedis(static function ($connection) use ($scripts): void {
+        foreach ($scripts as $i => $script) {
+            requireRedisCommand($connection, ['EVALSHA', sha1($script), '1', 'key']);
+            if ($i === 2 || $i === 7) {
+                // Script switches must also preserve the exact EVAL body
+                // if the server does not have the requested digest.
+                fwrite($connection, "-NOSCRIPT No matching script. Please use EVAL.\r\n");
+                requireRedisCommand($connection, ['EVAL', $script, '1', 'key']);
+            }
+            fwrite($connection, "*1\r\n\$2\r\nok\r\n");
+        }
+    }, static function (RedisSocketExecutor $executor) use ($scripts, $atLimit): void {
+        $cache = new ReflectionProperty(RedisSocketExecutor::class, 'scriptDigestCache');
+        foreach ($scripts as $i => $script) {
+            expect($executor->execute($script, ['key'], [], true))->toBe(['ok']);
+            $retained = $i === 5 ? $atLimit : $script;
+            // Directly verify the bounded cache contract, including that
+            // an over-limit script does not retain its source.
+            expect($cache->getValue($executor))->toBe([$retained, sha1($retained)]);
+        }
+        $executor->close();
+    });
+});
+
+
 test('lost mutation response is indeterminate and never replayed', function (): void {
     fakeRedis(static function ($connection,$listener): void {
         $command = readCommand($connection);

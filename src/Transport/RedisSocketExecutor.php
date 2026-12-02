@@ -22,6 +22,8 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
     /** @var array<int, string> */
     private array $slots = [];
     private bool $busy = false;
+    /** @var array{string, string}|null Exact script bytes and their SHA-1. */
+    private ?array $scriptDigestCache = null;
     private string $bootstrap;
     private readonly string $seed;
     private readonly int $pid;
@@ -172,7 +174,7 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
         $redirects = 0;
         $asking = false;
         $sha = true;
-        $digest = sha1($script);
+        $digest = $this->scriptDigest($script);
         while (true) {
             // Connection/authentication/ASKING have not submitted the mutation.
             try {
@@ -266,6 +268,20 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
                 ? new IndeterminateOperationException('Unexpected Redis operation response; no automatic retry.')
                 : new BackendFailureException('Unexpected Redis inspection response.');
         }
+    }
+
+    private function scriptDigest(string $script): string
+    {
+        if ($this->scriptDigestCache !== null && $this->scriptDigestCache[0] === $script) {
+            return $this->scriptDigestCache[1];
+        }
+        $digest = sha1($script);
+        // Keep only one exact source/digest pair. Do not retain arbitrary
+        // large caller-provided scripts in a long-lived executor.
+        if (strlen($script) <= 65536) {
+            $this->scriptDigestCache = [$script, $digest];
+        }
+        return $digest;
     }
 
     /** @param non-empty-list<string> $keys */
