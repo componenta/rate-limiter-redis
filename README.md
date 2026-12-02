@@ -78,3 +78,5 @@ For mixed atomic batches on a disposable Redis 8.4+ server, run `BASELINE_LUA=/p
 MIT.
 
 The standalone `php benchmarks/cluster-slot.php` microbenchmark compares individual CRC calculations with common-slot resolution for 1, 8, 32 and 128 keys sharing 4-, 32- or 128-byte tags. It measures PHP slot resolution only, excluding Redis I/O.
+
+For a paired scalar-script benchmark, run `BASELINE_LUA=/path/to/transition.lua php benchmarks/compare-scalar.php` on a disposable Redis 7+ instance with `REDIS_ENDPOINT` configured. It compares fixed, aligned-counter, token-bucket and GCRA transitions on the same server, including fractional refill, window rollover, and exact expiry. Independent fixtures verify every response and persisted hash/TTL, with warm per-script connections and alternating invocation order; `COMPARE_SCALAR_SAMPLES` defaults to 100 (20–500). Timing includes the controlled-clock adapter and Redis I/O, not fixture setup or verification. The quality job uses `ee0b1ff` as the pre-recovery-reuse baseline, so this measures cumulative script changes since that revision rather than attributing all differences to one optimization.

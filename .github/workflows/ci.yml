@@ -151,6 +151,10 @@ jobs:
         run: |
           git show f4ad174e26eb6980f92e7c42f7e54b1fc4e4a3aa:resources/lua/transition.lua > "$RUNNER_TEMP/rolling-before-header.lua"
           BASELINE_LUA="$RUNNER_TEMP/rolling-before-header.lua" php benchmarks/compare-batch.php
+      - name: Compare scalar policy transitions on the same Redis server
+        run: |
+          git show ee0b1ffe0e57d519ab95b684bb6048ade8809838:resources/lua/transition.lua > "$RUNNER_TEMP/scalar-before-recovery-reuse.lua"
+          BASELINE_LUA="$RUNNER_TEMP/scalar-before-recovery-reuse.lua" php benchmarks/compare-scalar.php
       - run: composer stress
         env:
           STRESS_ROUNDS: '30'
