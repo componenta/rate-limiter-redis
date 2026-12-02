@@ -145,6 +145,10 @@ jobs:
         run: |
           git show 8c5c1cb580103d4b245da2091ab11bb80b07bdda:resources/lua/transition.lua > "$RUNNER_TEMP/rolling-log-before-cap.lua"
           BASELINE_LUA="$RUNNER_TEMP/rolling-log-before-cap.lua" COMPARE_LOG_SAMPLES=100 COMPARE_LOG_WEIGHTED=1 composer bench:compare-log
+      - name: Compare speculative batch planning on the same Redis server
+        run: |
+          git show 434704913da3115aad751e164504b2c48497e6de:resources/lua/transition.lua > "$RUNNER_TEMP/rolling-before-batch-planning.lua"
+          BASELINE_LUA="$RUNNER_TEMP/rolling-before-batch-planning.lua" php benchmarks/compare-batch.php
       - run: composer stress
         env:
           STRESS_ROUNDS: '30'
