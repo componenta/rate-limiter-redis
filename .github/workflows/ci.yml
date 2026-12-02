@@ -141,6 +141,10 @@ jobs:
         run: |
           git show 8409e12e3bd9b29accdde1beb2e405fefb1d6794:resources/lua/transition.lua > "$RUNNER_TEMP/rolling-log-before-prefix.lua"
           BASELINE_LUA="$RUNNER_TEMP/rolling-log-before-prefix.lua" COMPARE_LOG_SAMPLES=100 composer bench:compare-log
+      - name: Measure incremental paired-field decoding
+        run: |
+          git show a76c1c662428a4e1cc08d1111901a209e57eff40:resources/lua/transition.lua > "$RUNNER_TEMP/rolling-log-before-decoder.lua"
+          BASELINE_LUA="$RUNNER_TEMP/rolling-log-before-decoder.lua" COMPARE_LOG_SAMPLES=100 composer bench:compare-log
       - run: composer stress
         env:
           STRESS_ROUNDS: '30'

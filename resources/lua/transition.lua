@@ -96,7 +96,8 @@ end
 -- A malformed unexamined suffix cannot be certified when the work budget
 -- is exhausted; return capacity instead of risking unbounded validation.
 local function decode(raw, logBudget, requested, cost)
-    local fields = string.gmatch(raw .. "|", "([^|]*)|")
+    local wire = raw .. "|"
+    local fields = string.gmatch(wire, "([^|]*)|")
     local v = {}
     for i=1,8 do
         local field = fields()
@@ -130,32 +131,34 @@ local function decode(raw, logBudget, requested, cost)
         -- still validated before a surviving suffix can be reused.
         local firstOffset=1
         for i=1,8 do firstOffset=firstOffset+#v[i]+1 end
-        for timestamp in fields do
+        local cursor=firstOffset
+        while cursor<=#wire do
             if count>=intrinsicLimit then return nil, "state" end
             -- Existing journals may have been written with a higher
             -- per-policy admission limit. Count every physical pair,
             -- including the expired prefix and logically expired state.
             if count>=logBudget then return nil, "capacity" end
-            local cost=fields()
-            local t=number(timestamp)
-            local k
-            -- Common positive single-digit weights need neither a
-            -- pattern match nor a decimal-to-number conversion.
-            if cost and #cost==1 then
-                local digit=string.byte(cost)-48
-                if digit>=1 and digit<=9 then k=digit end
-            else
-                k=number(cost)
-            end
+            -- One anchored match validates both decimal fields and their
+            -- delimiters. Never search ahead past malformed bytes. Check
+            -- the budget before examining even a truncated final pair.
+            local _,stop,timestamp,cost=string.find(wire,"^(%d+)|(%d+)|",cursor)
+            if not stop or #timestamp>16 or #cost>16
+                or (#timestamp>1 and string.byte(timestamp)==48)
+                or (#cost>1 and string.byte(cost)==48) then return nil, "state" end
+            local t=tonumber(timestamp)
+            local k=#cost==1 and string.byte(cost)-48 or tonumber(cost)
+            -- last and c-sum are already <= M; these bounds reject any
+            -- larger numbers, including an out-of-range 16-digit field.
             if t == nil or t <= prev or t > last or last-t >= w or not positive(k) or k > c-sum then
                 return nil, "state"
             end
+            cursor=stop+1
             count=count+1
             sum,prev=sum+k,t
             if t<=cutoff then
                 expired=expired+k
                 expiredCount=expiredCount+1
-                firstOffset=firstOffset+#timestamp+#cost+2
+                firstOffset=cursor
             else
                 if firstLive==nil then firstLive=t end
                 if entries then

@@ -965,20 +965,30 @@ test('exhausted read budget never examines an invalid journal suffix or changes 
         foreach ($charges as $charge) {
             expect($backend->consume($charge->key, $policy, 1)->accepted)->toBeTrue();
         }
-        $transport->execute(
-            'local raw=redis.call("GET",KEYS[1]); local invalid=string.gsub(raw,"|[0-9]+$","|0"); redis.call("SET",KEYS[1],invalid,"KEEPTTL"); return {"ok"}',
-            [$keyB], [], true,
-        );
-        // Reading B alone has enough budget to discover the zero cost.
-        expect(fn () => $backend->inspect($b->key, $policy))
-            ->toThrow(\Componenta\RateLimiter\Exception\InvalidStoredStateException::class);
-        $before = logBudgetState($transport, $space, $charges);
-        // After reading A, only one entry remains in the aggregate budget.
-        // The second timestamp of B is beyond the budget; its cost must not
-        // be decoded to distinguish corruption from resource exhaustion.
-        expect(fn () => $backend->consumeMany(new RateLimitBatch($a, $b)))
-            ->toThrow(\Componenta\RateLimiter\Exception\BackendCapacityException::class);
-        expect(logBudgetState($transport, $space, $charges))->toBe($before);
+        $raw = $transport->execute('return {redis.call("GET",KEYS[1])}', [$keyB], [], false)[0];
+        $fields = explode('|', $raw);
+        $corruptions = [
+            implode('|', array_replace($fields, [11 => '0'])),
+            implode('|', array_replace($fields, [10 => 'bad' . $fields[10]])),
+            implode('|', array_replace($fields, [10 => ''])),
+            implode('|', array_slice($fields, 0, -1)),
+            implode('|', array_replace($fields, [11 => ''])),
+        ];
+        foreach ($corruptions as $invalid) {
+            expect($transport->execute(
+                'redis.call("SET",KEYS[1],ARGV[1],"KEEPTTL"); return {"ok"}',
+                [$keyB], [$invalid], true,
+            ))->toBe(['ok']);
+            // Reading B alone has enough budget to detect the malformed pair.
+            expect(fn () => $backend->inspect($b->key, $policy))
+                ->toThrow(\Componenta\RateLimiter\Exception\InvalidStoredStateException::class);
+            $before = logBudgetState($transport, $space, $charges);
+            // After A, only one pair remains in the aggregate read budget.
+            // Malformed or truncated bytes beyond that budget are not read.
+            expect(fn () => $backend->consumeMany(new RateLimitBatch($a, $b)))
+                ->toThrow(\Componenta\RateLimiter\Exception\BackendCapacityException::class);
+            expect(logBudgetState($transport, $space, $charges))->toBe($before);
+        }
     } finally {
         cleanLogBudget($transport, $space, $charges);
     }
