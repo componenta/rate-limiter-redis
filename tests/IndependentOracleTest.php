@@ -256,3 +256,107 @@ test('validated recovery deadlines preserve exact window rollover and fractional
         }
     }
 });
+
+
+test('maximum weighted rolling histories survive repeated partial expiry and modular prefix rollover in both backends', function (): void {
+    [$redis, $clock] = controlledFixture();
+    $atomic = getenv('REDIS_ATOMIC') === '1';
+    $maximum = 4503599627370495;
+    $window = 32;
+    $policies = [
+        new SlidingWindowLogPolicy($maximum, $window),
+        new SlidingWindowLogPolicy($maximum - 7, $window),
+    ];
+    $keys = [
+        BucketKey::from('maximum-history', 'a'),
+        BucketKey::from('maximum-history', 'b'),
+    ];
+    // Both journals can hold at most two physical entries throughout the
+    // deterministic trace. The exact global budget exposes over-accounting
+    // during partial reclamation and same-millisecond coalescing.
+    $memory = new \Componenta\RateLimiter\Backend\InMemoryBackend($clock, 2, $window, 4);
+    $history = array_map(static fn ($p): EventHistoryOracle => new EventHistoryOracle($p), $policies);
+    $start = $clock->ms;
+    $check = static function (array $costs) use ($redis, $memory, $clock, $atomic, $policies, $keys, $history): void {
+        $now = $clock->ms;
+        $charges = [];
+        foreach ($costs as $i => $cost) {
+            $charges[] = new RateLimitCharge($keys[$i], $policies[$i], $cost);
+        }
+
+        if ($atomic && count($charges) > 1) {
+            $retry = 0;
+            foreach ($costs as $i => $cost) {
+                $retry = max($retry, $history[$i]->retry($now, $cost));
+            }
+            if ($retry === 0) {
+                foreach ($costs as $i => $cost) {
+                    $history[$i]->debit($now, $cost);
+                }
+            }
+            $batch = new RateLimitBatch(...$charges);
+            foreach ([$memory, $redis] as $backend) {
+                $result = $backend->consumeMany($batch);
+                expect([$result->accepted, $result->retryAfterMilliseconds])->toBe([$retry === 0, $retry]);
+                expect(array_map(independentSnapshot(...), $result->snapshots))->toBe(
+                    array_map(static fn (int $i): array => $history[$i]->snapshot($now), array_keys($costs)),
+                );
+            }
+        } else {
+            foreach ($costs as $i => $cost) {
+                $retry = $history[$i]->retry($now, $cost);
+                if ($retry === 0) {
+                    $history[$i]->debit($now, $cost);
+                }
+                foreach ([$memory, $redis] as $backend) {
+                    $result = $backend->consume($keys[$i], $policies[$i], $cost);
+                    expect([$result->accepted, $result->retryAfterMilliseconds])->toBe([$retry === 0, $retry]);
+                    expect(independentSnapshot($result->snapshot))->toBe($history[$i]->snapshot($now));
+                }
+            }
+        }
+
+        foreach ([$memory, $redis] as $backend) {
+            foreach ($keys as $i => $key) {
+                expect(independentSnapshot($backend->inspect($key, $policies[$i])))->toBe($history[$i]->snapshot($now));
+            }
+        }
+    };
+    try {
+        for ($cycle = 0; $cycle < 64; ++$cycle) {
+            $clock->ms = $start + $cycle * $window;
+            // Each heavy prefix expires at this tick, leaving the previous
+            // small suffix active. Accumulated historical weights exceed
+            // the modular prefix range, while
+            // the active usage remains within the exact policy bound.
+            $large = [$maximum - 1, $maximum - 9];
+            if ($cycle % 2 !== 0) {
+                $large = array_reverse($large, true);
+            }
+            $check($large);
+            // At the first cycle one member remains eligible. On an
+            // atomic server, the rejected full-capacity debit must leave it
+            // unchanged. On Redis 7 test only the denying member here.
+            $check($atomic ? [0 => $maximum, 1 => 1] : [0 => $maximum]);
+            ++$clock->ms;
+            // Split the two-unit debit to exercise same-tick coalescing
+            // without using another slot in the journal entry budget.
+            $check([0 => 1, 1 => 1]);
+            $check([1 => 1]);
+            $check([0 => $maximum - 32, 1 => $maximum - 39]);
+            ++$clock->ms;
+            $check([0 => 1, 1 => 1]);
+        }
+        $clock->ms = $start + 64 * $window + 1;
+        foreach ([$memory, $redis] as $backend) {
+            foreach ($keys as $i => $key) {
+                expect(independentSnapshot($backend->inspect($key, $policies[$i])))
+                    ->toBe([$policies[$i]->capacity, $policies[$i]->capacity, 0]);
+            }
+        }
+    } finally {
+        foreach ($keys as $i => $key) {
+            $redis->reset($key, $policies[$i]);
+        }
+    }
+});
