@@ -143,11 +143,14 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
         if ($this->busy) {
             throw new BackendFailureException('Redis executor is already executing an operation.');
         }
-        $keys = self::strings($keys);
-        $arguments = self::strings($arguments);
+        // Reject excessive cardinality before walking or copying either
+        // caller-provided list. Valid lists are still copied to detach any
+        // referenced elements before entering the socket/redirect path.
         if ($keys === [] || count($keys) > 128 || count($arguments) > 1024) {
             throw new \InvalidArgumentException('Invalid Redis script arguments.');
         }
+        $keys = self::strings($keys);
+        $arguments = self::strings($arguments);
         $slot = 0;
         if ($this->cluster) {
             $slot = self::commonSlot($keys);

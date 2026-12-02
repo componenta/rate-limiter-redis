@@ -204,7 +204,8 @@ test('invalid transport configuration is rejected before connecting', function (
 
 test('invalid transport arguments do not open a connection', function (): void {
     $executor=new RedisSocketExecutor('127.0.0.1:1');
-    foreach ([[[],[]],[[1],[]],[['x'],[1]],[[2=>'x'],[]],[array_fill(0,129,'x'),[]]] as [$keys,$args]) {
+    foreach ([[[],[]],[[1],[]],[['x'],[1]],[[2=>'x'],[]],[['x'],[2=>'a']],
+        [array_fill(0,129,'x'),[]],[['x'],array_fill(0,1025,'a')]] as [$keys,$args]) {
         expect(fn()=> $executor->execute('return {}',$keys,$args,true))->toThrow(InvalidArgumentException::class);
     }
 });
@@ -968,4 +969,25 @@ test('script source preserves exact bytes and maps missing or empty resources to
             unlink($path);
         }
     }
+});
+
+
+test('oversized transport lists are rejected before allocating another list', function (): void {
+    $executor = new RedisSocketExecutor('127.0.0.1:1');
+    $large = array_fill(0, 131_073, 'arg');
+    $reject = static function (array $keys, array $arguments) use ($executor): int {
+        $baseline = memory_get_usage(false);
+        memory_reset_peak_usage();
+        try {
+            $executor->execute('return {}', $keys, $arguments, true);
+            throw new RuntimeException('Oversized argument list was not rejected.');
+        } catch (InvalidArgumentException) {
+            return memory_get_peak_usage(false) - $baseline;
+        }
+    };
+    // Warm both rejection paths before measuring transient allocations.
+    $reject($large, []);
+    $reject(['key'], $large);
+    expect($reject($large, []))->toBeLessThan(256 * 1024);
+    expect($reject(['key'], $large))->toBeLessThan(256 * 1024);
 });

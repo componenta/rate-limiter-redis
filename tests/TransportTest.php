@@ -1068,3 +1068,20 @@ test('RESP cursor preserves all fields across packet boundaries and rejects trai
         expect($executor->execute($script, ['key'], [], true))->toBe(['ok']);
     });
 })->with([false, true]);
+
+
+test('transport accepts exact key and argument count bounds without changing binary arguments', function (): void {
+    $script = 'return {"ok"}';
+    $keys = array_map(static fn (int $i): string => 'boundary:' . $i, range(1, 128));
+    $args = array_fill(0, 1024, "a\r\n\0\xff");
+    fakeRedis(static function ($connection) use ($script, $keys, $args): void {
+        requireRedisCommand($connection, ['EVALSHA', sha1($script), '128', ...$keys, ...$args]);
+        fwrite($connection, "*1\r\n$2\r\nok\r\n");
+    }, static function (RedisSocketExecutor $executor) use ($script, $keys, $args): void {
+        expect(fn () => $executor->execute($script, [...$keys, 'extra'], $args, true))
+            ->toThrow(InvalidArgumentException::class);
+        expect(fn () => $executor->execute($script, $keys, [...$args, 'extra'], true))
+            ->toThrow(InvalidArgumentException::class);
+        expect($executor->execute($script, $keys, $args, true))->toBe(['ok']);
+    });
+});
