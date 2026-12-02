@@ -296,6 +296,7 @@ local function plan(p,s,k)
         if s then start,used=s.start,s.used end
         rem=c-used
         reset=used==0 and 0 or start+w-now
+        if op=="inspect" then return {rem=rem,reset=reset} end
         if k<=rem then
             after,afterReset,payload=rem-k,start+w-now,{start,used+k}
             retry=0
@@ -333,39 +334,50 @@ local function plan(p,s,k)
             end
         end
     elseif p.a=="counter" then
-        local window=floorDiv(now,w)
-        local b=w-(now-window*w)
-        local prev,cur=0,0
+        local b,prev,cur=0,0,0
         if s then
-            local shift=window-floorDiv(s.last,w)
-            if shift==0 then prev,cur=s.prev,s.cur
-            elseif shift==1 then prev=s.cur end
+            -- The decoder validates the end of the following aligned
+            -- window, and read() passes only logically active records.
+            -- More than one window left means the current count is still
+            -- in its original window. At equality it becomes previous.
+            reset=s.expiry-now
+            if reset>w then prev,cur,b=s.prev,s.cur,reset-w
+            else prev,b=s.cur,reset end
+        else
+            b=w-(now-floorDiv(now,w)*w)
+            reset=0
         end
         local free=(c-cur)*w-prev*b
         rem=floorDiv(free,w)
-        reset=cur>0 and b+w or (prev>0 and b or 0)
-        local cost=k*w
-        if cost<=free then
-            after,afterReset,payload=floorDiv(free-cost,w),b+w,{prev,cur+k}
+        if op=="inspect" then return {rem=rem,reset=reset} end
+        if k<=rem then
+            -- floor((free-k*w)/w) = floor(free/w)-k.
+            after,afterReset,payload=rem-k,b+w,{prev,cur+k}
             retry=0
         else
-            local deficit=cost-free
+            local deficit=k*w-free
             if deficit<=prev*b then retry=ceilDiv(deficit,prev)
             else retry=b+ceilDiv(deficit-prev*b,cur) end
         end
     else
         local capacity=c*p.q
         local debt=0
+        reset=0
         if s then
+            -- read() guarantees last <= now < expiry, and decode() proves
+            -- expiry=last+ceil(debt/rate). Thus elapsed*rate < stored debt
+            -- <= M, so the product is exact and cannot overshoot recovery.
             local elapsed=now-s.last
-            if elapsed<ceilDiv(s.debt,w) then debt=s.debt-elapsed*w end
+            debt=s.debt-elapsed*w
+            reset=s.expiry-now
         end
         local free=capacity-debt
-        rem,reset=floorDiv(free,p.q),ceilDiv(debt,w)
+        rem=floorDiv(free,p.q)
+        if op=="inspect" then return {rem=rem,reset=reset} end
         local cost=k*p.q
-        if cost<=free then
+        if k<=rem then
             local newDebt=debt+cost
-            after,afterReset,payload=floorDiv(capacity-newDebt,p.q),ceilDiv(newDebt,w),{newDebt}
+            after,afterReset,payload=rem-k,ceilDiv(newDebt,w),{newDebt}
             retry=0
         else retry=ceilDiv(cost-free,w) end
     end

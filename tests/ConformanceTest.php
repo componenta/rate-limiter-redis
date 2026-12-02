@@ -281,11 +281,15 @@ function luaMutationTrace(string $scenario,?array $mutation=null):array
                 if ($mutated && $cause instanceof UnexpectedValueException
                     && (($e instanceof \Componenta\RateLimiter\Exception\BackendFailureException
                         && $e->getMessage()==='Invalid Redis inspection response.'
-                        && $cause->getMessage()==='Remaining quota and recovery delay describe incompatible previous-window usage.')
+                        && in_array($cause->getMessage(), [
+                            'Remaining quota and recovery delay describe incompatible previous-window usage.',
+                            'Remaining quota and recovery delay describe incompatible continuous debt.',
+                        ], true))
                     || ($e instanceof \Componenta\RateLimiter\Exception\IndeterminateOperationException
                         && $e->getMessage()==='Invalid response to a mutating Redis operation.'
                         && in_array($cause->getMessage(), [
                             'Remaining quota and recovery delay describe incompatible previous-window usage.',
+                            'Remaining quota and recovery delay describe incompatible continuous debt.',
                             'Impossible denied quota.',
                         ], true)))) {
                     return ['invalid-wire-invariant',$e::class,$cause->getMessage()];

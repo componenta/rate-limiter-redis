@@ -217,3 +217,42 @@ test('independent history oracle proves earliest weighted eligibility and reset 
         }
     }
 });
+
+
+test('validated recovery deadlines preserve exact window rollover and fractional refill transitions', function (): void {
+    [$backend, $clock] = controlledFixture();
+    $counterSteps = [[12, 4], [12, 0], [13, 0], [13, 2], [14, 2], [17, 2],
+        [25, 0], [26, 1], [38, 0], [39, 7], [52, 0], [65, 0]];
+    $continuousSteps = [[0, 7], [1, 1], [2, 1], [3, 1], [17, 7], [18, 7],
+        [33, 0], [34, 0], [34, 7], [50, 0]];
+    foreach ([
+        [new SlidingWindowCounterPolicy(7, 13), $counterSteps],
+        [new TokenBucketPolicy(7, 4, 9), $continuousSteps],
+        [new GcraPolicy(7, 4, 9), $continuousSteps],
+        [new FixedWindowPolicy(7, 13), [[0, 3], [0, 0], [12, 5], [13, 0], [13, 7], [25, 0], [26, 0]]],
+    ] as $i => [$policy, $steps]) {
+        $key = BucketKey::from('deadline-oracle', (string) $i);
+        $history = new EventHistoryOracle($policy);
+        $start = $clock->ms + (13 - $clock->ms % 13);
+        try {
+            foreach ($steps as [$offset, $cost]) {
+                $clock->ms = $start + $offset;
+                $now = $clock->ms;
+                expect(independentSnapshot($backend->inspect($key, $policy)))->toBe($history->snapshot($now));
+                if ($cost === 0) {
+                    continue;
+                }
+                $retry = $history->retry($now, $cost);
+                if ($retry === 0) {
+                    $history->debit($now, $cost);
+                }
+                $result = $backend->consume($key, $policy, $cost);
+                expect([$result->accepted, $result->retryAfterMilliseconds])->toBe([$retry === 0, $retry]);
+                expect(independentSnapshot($result->snapshot))->toBe($history->snapshot($now));
+                expect(independentSnapshot($backend->inspect($key, $policy)))->toBe($history->snapshot($now));
+            }
+        } finally {
+            $backend->reset($key, $policy);
+        }
+    }
+});
