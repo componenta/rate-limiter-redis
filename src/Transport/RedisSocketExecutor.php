@@ -156,7 +156,7 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
         $arguments = self::strings($arguments);
         $slot = 0;
         if ($this->cluster) {
-            $slot = self::commonSlot($keys);
+            $slot = ClusterSlot::common($keys);
             if ($slot === null) {
                 throw new UnsupportedPolicyException('Atomic Redis Cluster operation requires a single hash slot.');
             }
@@ -230,7 +230,7 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
                     // declared key can establish a pre-execution rejection.
                     // Standalone operations compute slots only on this error
                     // path, never during ordinary request processing.
-                    $expectedSlot = $this->cluster ? $slot : self::commonSlot($keys);
+                    $expectedSlot = $this->cluster ? $slot : ClusterSlot::common($keys);
                     if ($target !== null && $expectedSlot !== null && (int) $parts[2] === $expectedSlot) {
                         if (!$this->cluster) {
                             $this->discard($node);
@@ -288,18 +288,6 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
             $this->scriptDigestCache = [$script, $digest];
         }
         return $digest;
-    }
-
-    /** @param non-empty-list<string> $keys */
-    private static function commonSlot(array $keys): ?int
-    {
-        $slot = ClusterSlot::of($keys[0]);
-        for ($i = 1, $count = count($keys); $i < $count; ++$i) {
-            if (ClusterSlot::of($keys[$i]) !== $slot) {
-                return null;
-            }
-        }
-        return $slot;
     }
 
     /** @param array<array-key, mixed> $values

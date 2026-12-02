@@ -991,3 +991,74 @@ test('oversized transport lists are rejected before allocating another list', fu
     expect($reject($large, []))->toBeLessThan(256 * 1024);
     expect($reject(['key'], $large))->toBeLessThan(256 * 1024);
 });
+
+
+test('common cluster slot accepts exact shared materials and true collisions while rejecting every mismatched member', function (): void {
+    // All two-byte binary keys partition into the actual CRC16 slots.
+    // Distinct raw keys in each partition are accepted; equality of tags
+    // must not become a necessary condition for same-slot operations.
+    $groups = [];
+    for ($i = 0; $i < 65536; ++$i) {
+        $key = pack('n', $i);
+        $groups[referenceRedisClusterSlot($key)][] = $key;
+    }
+    foreach ($groups as $slot => $keys) {
+        if (ClusterSlot::common($keys) !== $slot || ClusterSlot::common(array_reverse($keys)) !== $slot) {
+            throw new RuntimeException('Rejected a true Redis hash-slot collision.');
+        }
+    }
+
+    $oracle = static function (array $keys): ?int {
+        $slot = referenceRedisClusterSlot($keys[0]);
+        foreach ($keys as $key) {
+            if (referenceRedisClusterSlot($key) !== $slot) {
+                return null;
+            }
+        }
+        return $slot;
+    };
+    $random = new Random\Randomizer(new Random\Engine\Mt19937(70621));
+    foreach ([1, 4, 32, 128] as $length) {
+        foreach ([1, 8, 32, 128] as $size) {
+            $tag = str_repeat('a', $length);
+            $keys = array_map(static fn (int $i): string => 'p:{' . $tag . '}:' . $i, range(1, $size));
+            expect(ClusterSlot::common($keys))->toBe($oracle($keys));
+            foreach ([0, intdiv($size, 2), $size - 1] as $position) {
+                $changed = $keys;
+                $changed[$position] = '{foreign}:' . $position;
+                expect(ClusterSlot::common($changed))->toBe($oracle($changed));
+            }
+        }
+    }
+    // A bare key and a tagged key can have the same material. Only the
+    // first pair matters: empty braces do not permit later-tag selection.
+    foreach ([
+        ['tag', '{tag}', 'a:{tag}:b'],
+        ['{}later{tag}', '{tag}'],
+        ["a:{x\0y}:b", "c:{x\0y}:d", "x\0y"],
+        ['{', '}', '{{}}', '{x}{y}'],
+        ['a:{0}', '0', 'b:{00}'],
+        ['0', '0'],
+        ['', ''],
+    ] as $keys) {
+        expect(ClusterSlot::common($keys))->toBe($oracle($keys));
+    }
+    for ($i = 0; $i < 2000; ++$i) {
+        $tag = $random->getBytes($random->getInt(1, 128));
+        $keys = [];
+        for ($j = 0, $size = $random->getInt(1, 16); $j < $size; ++$j) {
+            $prefix = $random->getBytes($random->getInt(1, 16));
+            $keys[] = match ($i % 5) {
+                0 => 'p:{' . $tag . '}:' . $prefix,
+                1 => '{}' . $prefix . '{' . $tag . '}',
+                2 => $prefix,
+                3 => '{' . $tag . '}',
+                default => $j % 2 === 0 ? 'x{' . $tag . '}' : $tag,
+            };
+        }
+        if (ClusterSlot::common($keys) !== $oracle($keys)) {
+            throw new RuntimeException('Common slot diverged from the polynomial reference.');
+        }
+    }
+    expect(true)->toBeTrue();
+});
