@@ -146,10 +146,13 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
         // Reject excessive cardinality before walking or copying either
         // caller-provided list. Valid lists are still copied to detach any
         // referenced elements before entering the socket/redirect path.
-        if ($keys === [] || count($keys) > 128 || count($arguments) > 1024) {
+        if (count($keys) > 128 || count($arguments) > 1024) {
             throw new \InvalidArgumentException('Invalid Redis script arguments.');
         }
         $keys = self::strings($keys);
+        if ($keys === []) {
+            throw new \InvalidArgumentException('Invalid Redis script arguments.');
+        }
         $arguments = self::strings($arguments);
         $slot = 0;
         if ($this->cluster) {
