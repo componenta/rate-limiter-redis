@@ -96,17 +96,34 @@ end
 -- A malformed unexamined suffix cannot be certified when the work budget
 -- is exhausted; return capacity instead of risking unbounded validation.
 local function decode(raw, logBudget, requested, cost, prepareDebit)
-    local wire = raw .. "|"
-    local fields = string.gmatch(wire, "([^|]*)|")
-    local v = {}
-    for i=1,8 do
-        local field = fields()
-        if not field or field == "" or #field > 64 then return nil, "state" end
-        v[i]=field
+    local wire=raw.."|"
+    local p,last,expiry,firstOffset,fields
+    local header=requested.header
+    -- Exact equality includes the version, fingerprint, all canonical
+    -- parameters and the final delimiter. These bytes were already
+    -- validated in the request; this is not a fingerprint-only shortcut.
+    if header and string.sub(raw,1,#header)==header then
+        p=requested
+        local _,stop,lastField,expiryField=string.find(wire,"^([^|]*)|([^|]*)|",#header+1)
+        if not stop then return nil, "state" end
+        last,expiry=number(lastField),number(expiryField)
+        firstOffset=stop+1
+    else
+        -- A historical or damaged identity must still pass the original
+        -- complete header checks, even when it is logically expired.
+        fields=string.gmatch(wire,"([^|]*)|")
+        local v={}
+        firstOffset=1
+        for i=1,8 do
+            local field=fields()
+            if not field or field=="" or #field>64 then return nil, "state" end
+            v[i]=field
+            firstOffset=firstOffset+#field+1
+        end
+        if v[1]~="1" then return nil, "state" end
+        p=policy(v[2],v[3],number(v[4]),number(v[5]),number(v[6]))
+        last,expiry=number(v[7]),number(v[8])
     end
-    if v[1] ~= "1" then return nil, "state" end
-    local p = policy(v[2], v[3], number(v[4]), number(v[5]), number(v[6]))
-    local last, expiry = number(v[7]), number(v[8])
     if not p or last == nil or not expiry or last > M-p.h or expiry <= last or expiry > last+p.h then
         return nil, "state"
     end
@@ -131,8 +148,6 @@ local function decode(raw, logBudget, requested, cost, prepareDebit)
         -- Keep the byte offset of the first surviving pair. The header
         -- and each pair have canonical pipe delimiters; all bytes are
         -- still validated before a surviving suffix can be reused.
-        local firstOffset=1
-        for i=1,8 do firstOffset=firstOffset+#v[i]+1 end
         local cursor=firstOffset
         while cursor<=#wire do
             if count>=intrinsicLimit then return nil, "state" end
@@ -194,6 +209,7 @@ local function decode(raw, logBudget, requested, cost, prepareDebit)
             end
         end
     else
+        fields=fields or string.gmatch(string.sub(wire,firstOffset),"([^|]*)|")
         local a=number(fields())
         if p.a == "fixed" then
             local start,used=a,number(fields())
@@ -250,10 +266,13 @@ local function decode(raw, logBudget, requested, cost, prepareDebit)
 end
 
 local function encode(p, payload, expiry)
-    local fields={"1",p.a,p.f,dec(p.c),dec(p.p),dec(p.q),dec(now),dec(expiry)}
+    -- Plans only reference validated request policies. Reuse their exact
+    -- canonical header instead of formatting those integers again.
+    local prefix=p.header..dec(now).."|"..dec(expiry)
     if type(payload)=="string" then
-        return table.concat(fields,"|").."|"..payload
+        return prefix.."|"..payload
     end
+    local fields={prefix}
     for _,v in ipairs(payload) do
         fields[#fields+1]=type(v)=="string" and v or dec(v)
     end
@@ -407,6 +426,7 @@ for i,key in ipairs(KEYS) do
     local k=number(ARGV[j+5])
     if not p or not positive(k) or k>p.c or not bounded(p) then return err("unsupported") end
     if now>M-p.h then return err("clock") end
+    p.header=table.concat({"1",ARGV[j],ARGV[j+1],ARGV[j+2],ARGV[j+3],ARGV[j+4]},"|").."|"
     requests[i]={p=p,k=k}
 end
 
