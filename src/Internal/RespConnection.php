@@ -41,7 +41,10 @@ final class RespConnection
             $ssl += $tlsOptions;
         }
         $context = stream_context_create(['ssl' => $ssl]);
-        $stream = @stream_socket_client($uri, $errno, $error, $connectTimeout, STREAM_CLIENT_CONNECT, $context);
+        // PHP converts the connection timeout to a timeval. A positive
+        // sub-microsecond value otherwise truncates to zero, which can
+        // remove the deadline during the TLS handshake.
+        $stream = @stream_socket_client($uri, $errno, $error, max(0.000001, $connectTimeout), STREAM_CLIENT_CONNECT, $context);
         if ($stream === false) {
             throw new \RuntimeException('Redis connection failed.');
         }

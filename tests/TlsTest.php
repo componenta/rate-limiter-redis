@@ -76,7 +76,7 @@ test('real Redis TLS validates CA and peer identity and supports mutual TLS', fu
 });
 
 
-test('an unresponsive TLS peer cannot consume the default PHP socket timeout', function (): void {
+test('an unresponsive TLS peer cannot consume the default PHP socket timeout', function (float $connectTimeout): void {
     if (getenv('REDIS_TLS_ENDPOINT') === false || !function_exists('pcntl_fork')) {
         test()->markTestSkipped('Requires TLS test environment and pcntl.');
     }
@@ -105,7 +105,7 @@ test('an unresponsive TLS peer cannot consume the default PHP socket timeout', f
 
     fclose($listener);
     try {
-        $executor = new RedisSocketExecutor($endpoint, tls: true, connectTimeout: 0.15, commandTimeout: 1.0);
+        $executor = new RedisSocketExecutor($endpoint, tls: true, connectTimeout: $connectTimeout, commandTimeout: 1.0);
         $started = hrtime(true);
         expectTlsConnectionFailure(fn () => $executor->execute('return {"ok"}', ['tls-timeout'], [], true));
         $elapsed = (hrtime(true) - $started) / 1e9;
@@ -115,7 +115,7 @@ test('an unresponsive TLS peer cannot consume the default PHP socket timeout', f
         pcntl_waitpid($pid, $status);
         expect(pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0)->toBeTrue();
     }
-});
+})->with([0.15, 0.0000001]);
 
 
 /**
