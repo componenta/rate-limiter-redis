@@ -318,7 +318,11 @@ function luaMutationTrace(string $scenario,?array $mutation=null):array
                 $consume($key,$p,3);
                 $clock->ms+=20;
                 $consume($key,$p,4);
+                $consume($key,$p,6); // exact cumulative prefix boundary
                 $consume($key,$p,7);
+                $consume($key,$p,1); // fill on the same tick
+                $consume($key,$p,1); // unit denial
+                $consume($key,$p,10); // full-capacity denial
                 $clock->ms+=80;
                 $inspect($key,$p);
                 break;
@@ -383,7 +387,8 @@ test('curated Lua mutants are rejected by deterministic reference traces', funct
     ['fixed','after,afterReset,payload=rem-k,start+w-now,{start,used+k}',
         'after,afterReset,payload=rem-k,start+w-now,{start,math.min(c,used+k+1)}'],
     ['log','if t<=cutoff then','if t<cutoff then'],
-    ['log','dec(entries[#entries]+k)','dec(entries[#entries])'],
+    ['log','dec(s.lastCost+k)','dec(s.lastCost)'],
+    ['log','if entries[2*mid]<needed then','if entries[2*mid]<=needed then'],
     ['counter','local free=(c-cur)*w-prev*b','local free=(c-cur)*w-prev*w'],
     ['token','debt=s.debt-elapsed*w','debt=s.debt'],
     ['gcra','debt=s.debt-elapsed*w','debt=s.debt'],
@@ -940,9 +945,9 @@ test('targeted Lua journal budget mutations change an independently asserted tra
     ['expired', 'capacity', 'if now >= s.expiry then return nil,n,count,nil end', 'if now >= s.expiry then return nil,n,0,nil end'],
     ['fresh', 'capacity', 'if count>maxLog or count>maxBatchLog-totalLogWrite then', 'if count>maxLog then'],
     ['fresh', 'capacity', 'totalLogWrite=totalLogWrite+count', 'totalLogWrite=totalLogWrite'],
-    ['coalesce', 'accepted', 'local count=#entries/2+(merged and 0 or 1)', 'local count=#entries/2+1'],
-    ['append', 'capacity', 'local count=#entries/2+(merged and 0 or 1)', 'local count=#entries/2'],
-    ['prune', 'accepted', 'local count=#entries/2+(merged and 0 or 1)', 'local count=(s and s.logCount or 0)+(merged and 0 or 1)'],
+    ['coalesce', 'accepted', 'local count=(s and s.liveCount or 0)+(merged and 0 or 1)', 'local count=(s and s.liveCount or 0)+1'],
+    ['append', 'capacity', 'local count=(s and s.liveCount or 0)+(merged and 0 or 1)', 'local count=(s and s.liveCount or 0)'],
+    ['prune', 'accepted', 'local count=(s and s.liveCount or 0)+(merged and 0 or 1)', 'local count=(s and s.logCount or 0)+(merged and 0 or 1)'],
 ]);
 
 test('exhausted read budget never examines an invalid journal suffix or changes either bucket', function (): void {
@@ -1259,5 +1264,72 @@ test('optimized exact-log transitions preserve canonical bytes and deadlines acr
         expect($capture())->toBe(['absent', '-2']);
     } finally {
         $transport->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
+    }
+});
+
+
+test('weighted prefix retry search preserves exact deadlines for unit, intermediate and full charges', function (): void {
+    [$backend, $clock] = controlledFixture();
+    $key = BucketKey::from('log-prefix', 'weighted');
+    $weights = array_map(static fn (int $i): int => 1 + $i % 7, range(0, 128));
+    $capacity = array_sum($weights) + 2;
+    $window = 256;
+    $policy = new SlidingWindowLogPolicy($capacity, $window);
+    $history = [];
+    $assertDenied = static function (array $journal, array $costs) use ($backend, $clock, $key, $policy, $capacity, $window): void {
+        $remaining = $capacity - array_sum($journal);
+        $reset = array_key_last($journal) + $window - $clock->ms;
+        foreach ($costs as $cost) {
+            $deficit = $cost - $remaining;
+            if ($deficit <= 0) {
+                throw new LogicException('Expected a denial fixture.');
+            }
+            $retry = 0;
+            foreach ($journal as $at => $weight) {
+                $deficit -= $weight;
+                if ($deficit <= 0) {
+                    $retry = $at + $window - $clock->ms;
+                    break;
+                }
+            }
+            $result = $backend->consume($key, $policy, $cost);
+            expect([$result->accepted, $result->snapshot->remaining, $result->snapshot->resetAfterMilliseconds, $result->retryAfterMilliseconds])
+                ->toBe([false, $remaining, $reset, $retry]);
+        }
+    };
+    try {
+        foreach ($weights as $weight) {
+            ++$clock->ms;
+            expect($backend->consume($key, $policy, $weight)->accepted)->toBeTrue();
+            $history[$clock->ms] = $weight;
+        }
+        // Unit charges merge into the last pair without a numeric index.
+        for ($i = 0; $i < 2; ++$i) {
+            expect($backend->consume($key, $policy, 1)->accepted)->toBeTrue();
+            ++$history[$clock->ms];
+        }
+        $prefix = 0;
+        $costs = [1, $capacity - 1, $capacity];
+        foreach ($history as $weight) {
+            $prefix += $weight;
+            $costs[] = $prefix;
+            if ($prefix < $capacity) {
+                $costs[] = $prefix + 1;
+            }
+        }
+        $assertDenied($history, array_unique($costs));
+
+        // Expire exactly 64 entries. Prefixes must be relative to the live
+        // suffix, not the physical history that remains in Redis.
+        $clock->ms = array_keys($history)[63] + $window;
+        $history = array_filter($history, static fn (int $at): bool => $at + $window > $clock->ms, ARRAY_FILTER_USE_KEY);
+        $free = $capacity - array_sum($history);
+        $assertDenied($history, [$free + 1, $free + 2, $capacity - 1, $capacity]);
+        expect($backend->consume($key, $policy, $free)->accepted)->toBeTrue();
+        $history[$clock->ms] = $free;
+        $assertDenied($history, [1, 2, 3, intdiv($capacity, 2), $capacity - 1, $capacity]);
+        expect($backend->inspect($key, $policy)->remaining)->toBe(0);
+    } finally {
+        $backend->reset($key, $policy);
     }
 });

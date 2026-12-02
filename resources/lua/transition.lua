@@ -95,7 +95,7 @@ end
 -- aggregate entry budget while iterating, not after decoding a whole journal.
 -- A malformed unexamined suffix cannot be certified when the work budget
 -- is exhausted; return capacity instead of risking unbounded validation.
-local function decode(raw, logBudget)
+local function decode(raw, logBudget, requested, cost)
     local fields = string.gmatch(raw .. "|", "([^|]*)|")
     local v = {}
     for i=1,8 do
@@ -115,9 +115,14 @@ local function decode(raw, logBudget)
     local s = {p=p,last=last,expiry=expiry}
     local c, w = p.c, p.p
     if p.a == "log" then
-        local entries=op=="consume" and {} or nil
+        -- Unit and full-capacity charges need only the first or last live
+        -- deadline. Retain a numeric prefix index only for intermediate
+        -- weighted charges against a compatible, active journal.
+        local retain=op=="consume" and now<expiry and samePolicy(p,requested)
+        local entries=retain and cost>1 and cost<c and {} or nil
         local sum,prev=0,-1
-        local count,expired,lastCostBytes=0,0,0
+        local count,expired,expiredCount,lastCostBytes=0,0,0,0
+        local firstLive,lastCost
         local intrinsicLimit=math.min(c,w)
         local cutoff=now-w
         -- Keep the byte offset of the first surviving pair. The header
@@ -149,23 +154,31 @@ local function decode(raw, logBudget)
             sum,prev=sum+k,t
             if t<=cutoff then
                 expired=expired+k
+                expiredCount=expiredCount+1
                 firstOffset=firstOffset+#timestamp+#cost+2
-            elseif entries then
-                entries[#entries+1]=t
-                entries[#entries+1]=k
+            else
+                if firstLive==nil then firstLive=t end
+                if entries then
+                    entries[#entries+1]=t
+                    entries[#entries+1]=sum-expired
+                end
             end
+            lastCost=k
             lastCostBytes=#cost
         end
         if prev ~= last or expiry ~= last+w then return nil, "state" end
         s.logCount=count
         s.logRemaining=c-(sum-expired)
-        -- Inspection and reset need no per-entry arrays or retained
-        -- payload. A consume retains numeric live pairs for exact retry
-        -- calculation, plus a reference to the original validated bytes.
-        if entries then
+        -- Keep the original validated bytes for accepted writes. No
+        -- per-entry arrays are needed for unit/full charges, inspection,
+        -- reset, incompatible policies or expired records.
+        if retain then
             s.entries=entries
+            s.liveCount=count-expiredCount
+            s.firstLive=firstLive
             s.raw=raw
             s.firstOffset=firstOffset
+            s.lastCost=lastCost
             s.lastCostBytes=lastCostBytes
         end
     else
@@ -237,7 +250,7 @@ end
 
 -- Return the number of physically decoded entries even when the record is
 -- logically expired: CPU work has already been spent reading that journal.
-local function read(key, budget, logBudget)
+local function read(key, budget, logBudget, requested, cost)
     local n=redis.pcall("STRLEN",key)
     if type(n)=="table" and n.err then
         return nil,0,0,string.sub(n.err,1,9)=="WRONGTYPE" and "state" or "backend"
@@ -252,7 +265,7 @@ local function read(key, budget, logBudget)
     if type(raw)=="table" and raw.err then return nil,0,0,"backend" end
     if raw == false then return nil,0,0,nil end
     if type(raw)~="string" or #raw~=n then return nil,0,0,"state" end
-    local s,e=decode(raw,logBudget)
+    local s,e=decode(raw,logBudget,requested,cost)
     if not s then return nil,0,0,e end
     local count=s.logCount or 0
     local ttl=redis.pcall("PEXPIRETIME",key)
@@ -281,22 +294,32 @@ local function plan(p,s,k)
         rem=s and s.logRemaining or c
         reset=s and s.expiry-now or 0
         if op=="inspect" then return {rem=rem,reset=reset} end
-        local entries=s and s.entries or {}
         if k<=rem then
             -- Materialize the accepted payload only after every member
             -- accepts and the aggregate output entry budget is checked.
             after,afterReset,retry=rem-k,w,0
             local merged=s and s.last==now
-            local count=#entries/2+(merged and 0 or 1)
+            local count=(s and s.liveCount or 0)+(merged and 0 or 1)
             payload={state=s,cost=k,count=count,merged=merged}
         elseif k==c then
             -- The full capacity is available only after the final live pair.
             retry=reset
         else
             local needed=k-rem
-            for i=1,#entries,2 do
-                if needed<=entries[i+1] then retry=entries[i]+w-now; break end
-                needed=needed-entries[i+1]
+            if needed==1 then
+                -- A positive entry always covers a one-unit deficit.
+                retry=s.firstLive+w-now
+            else
+                -- The active cumulative weights are strictly increasing.
+                -- Locate the first prefix covering the deficit exactly.
+                local entries=s.entries
+                local lo,hi=1,#entries/2
+                while lo<hi do
+                    local mid=math.floor((lo+hi)/2)
+                    if entries[2*mid]<needed then lo=mid+1
+                    else hi=mid end
+                end
+                retry=entries[2*lo-1]+w-now
             end
         end
     elseif p.a=="counter" then
@@ -359,8 +382,7 @@ local function acceptedLogPayload(plan)
     -- The complete record has already passed canonical validation.
     -- Copy only its surviving suffix and format the new/changed pair.
     if log.merged then
-        local entries=s.entries
-        return string.sub(s.raw,s.firstOffset,#s.raw-s.lastCostBytes)..dec(entries[#entries]+k)
+        return string.sub(s.raw,s.firstOffset,#s.raw-s.lastCostBytes)..dec(s.lastCost+k)
     end
     return string.sub(s.raw,s.firstOffset).."|"..dec(now).."|"..dec(k)
 end
@@ -368,7 +390,7 @@ end
 local plans,totalRead,totalLogRead,maxRetry = {},0,0,0
 for i,key in ipairs(KEYS) do
     local p,k=requests[i].p,requests[i].k
-    local s,n,count,e=read(key,maxBatch-totalRead,maxBatchLog-totalLogRead)
+    local s,n,count,e=read(key,maxBatch-totalRead,maxBatchLog-totalLogRead,p,k)
     if e then return err(e) end
     totalRead=totalRead+n
     totalLogRead=totalLogRead+count
