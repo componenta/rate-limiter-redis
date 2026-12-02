@@ -935,8 +935,20 @@ test('script source preserves exact bytes and maps missing or empty resources to
         file_put_contents($path, $source);
         expect(\Componenta\RateLimiter\Redis\Internal\ScriptSource::load($path))->toBe($source);
         unlink($path);
-        expect(fn () => \Componenta\RateLimiter\Redis\Internal\ScriptSource::load($path))
-            ->toThrow(BackendFailureException::class);
+        // Observe the deliberately suppressed diagnostic ourselves rather
+        // than letting PHPUnit register it as an unexpected test warning.
+        $suppressed = [];
+        set_error_handler(static function (int $severity) use (&$suppressed): bool {
+            $suppressed[] = (error_reporting() & $severity) === 0;
+            return true;
+        });
+        try {
+            expect(fn () => \Componenta\RateLimiter\Redis\Internal\ScriptSource::load($path))
+                ->toThrow(BackendFailureException::class);
+            expect($suppressed)->toBe([true]);
+        } finally {
+            restore_error_handler();
+        }
 
         // PHP still calls a custom handler for suppressed warnings. Preserve
         // the domain exception even when that handler throws unconditionally.
