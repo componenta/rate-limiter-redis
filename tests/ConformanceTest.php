@@ -1343,3 +1343,92 @@ test('weighted prefix retry search preserves exact deadlines for unit, intermedi
         $backend->reset($key, $policy);
     }
 });
+
+
+test('weighted retry index retains only the necessary prefix and still validates every physical pair', function (): void {
+    [$backend, $clock, $transport, $space] = logBudgetFixture(1024, 4096);
+    $source = file_get_contents(__DIR__ . '/../resources/lua/transition.lua');
+    if ($source === false || ($end = strpos($source, 'local requests, seen = {}, {}')) === false) {
+        throw new LogicException('Missing production decoder boundary.');
+    }
+    // Read-only probe of the actual decoder. Inspect its memory-relevant
+    // invariant without returning arbitrary journal bytes through RESP.
+    $probe = substr($source, 0, $end) . <<<'LUA'
+local p=policy(ARGV[7],ARGV[8],number(ARGV[9]),number(ARGV[10]),number(ARGV[11]))
+local cost=number(ARGV[12])
+local s,e=decode(redis.call("GET",KEYS[1]),maxBatchLog,p,cost)
+if not s then return {"error",e} end
+local entries=s.entries
+return {"ok",dec(s.logCount),dec(s.liveCount),dec(entries and #entries/2 or 0),
+    dec(entries and entries[#entries] or 0)}
+LUA;
+    $executor = new ControlledRedisClock($transport, $clock);
+    $weights = array_map(static fn (int $i): int => 1 + $i % 7, range(0, 511));
+    $capacity = array_sum($weights);
+    $window = 1024;
+    $policy = new SlidingWindowLogPolicy($capacity, $window);
+    $charge = RateLimitCharge::from('bounded-prefix', 'weighted', $policy);
+    $redisKey = $space->key($charge->key);
+    $last = $clock->ms;
+    $first = $last - count($weights) + 1;
+    $fields = ['1', 'log', $policy->fingerprint, (string) $capacity, (string) $window, '0', (string) $last, (string) ($last + $window)];
+    foreach ($weights as $i => $weight) {
+        $fields[] = (string) ($first + $i);
+        $fields[] = (string) $weight;
+    }
+    $write = static function (array $fields) use ($transport, $redisKey, $last, $window): void {
+        expect($transport->execute('redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',
+            [$redisKey], [implode('|', $fields), (string) ($last + $window)], true))->toBe(['ok']);
+    };
+    try {
+        $write($fields);
+        foreach ([0, 100, 511] as $expired) {
+            $clock->ms = $expired === 0 ? $last : $first + $expired - 1 + $window;
+            $live = array_slice($weights, $expired);
+            $remaining = $capacity - array_sum($live);
+            foreach (array_unique([1, 2, 8, 64, intdiv($capacity, 2), $capacity - 1, $capacity,
+                min($capacity, $remaining + 1), min($capacity, $remaining + 2)]) as $cost) {
+                $sum = $count = 0;
+                if ($cost > 1 && $cost < $capacity) {
+                    foreach ($live as $weight) {
+                        ++$count;
+                        $sum += $weight;
+                        if ($sum >= $cost) {
+                            break;
+                        }
+                    }
+                }
+                $args = ['consume', '1024', '65536', '1048576', '86400000', '4096',
+                    'log', $policy->fingerprint, (string) $capacity, (string) $window, '0', (string) $cost];
+                expect($executor->execute($probe, [$redisKey], $args, false))->toBe([
+                    'ok', '512', (string) count($live), (string) $count, (string) $sum,
+                ]);
+                if ($cost > $remaining) {
+                    $deficit = $cost - $remaining;
+                    $retry = 0;
+                    foreach ($live as $i => $weight) {
+                        $deficit -= $weight;
+                        if ($deficit <= 0) {
+                            $retry = $first + $expired + $i + $window - $clock->ms;
+                            break;
+                        }
+                    }
+                    $result = $backend->consume($charge->key, $policy, $cost);
+                    expect([$result->accepted, $result->snapshot->remaining, $result->retryAfterMilliseconds])
+                        ->toBe([false, $remaining, $retry]);
+                }
+            }
+        }
+        // A two-unit index stops near the start of the journal. Damage at
+        // the very last entry must nevertheless fail closed, not be skipped.
+        $clock->ms = $last;
+        $fields[array_key_last($fields)] = '0';
+        $write($fields);
+        $before = logBudgetState($transport, $space, [$charge]);
+        expect(fn () => $backend->consume($charge->key, $policy, 2))
+            ->toThrow(\Componenta\RateLimiter\Exception\InvalidStoredStateException::class);
+        expect(logBudgetState($transport, $space, [$charge]))->toBe($before);
+    } finally {
+        cleanLogBudget($transport, $space, [$charge]);
+    }
+});

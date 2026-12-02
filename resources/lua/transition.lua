@@ -121,6 +121,8 @@ local function decode(raw, logBudget, requested, cost)
         -- weighted charges against a compatible, active journal.
         local retain=op=="consume" and now<expiry and samePolicy(p,requested)
         local entries=retain and cost>1 and cost<c and {} or nil
+        local indexing=entries
+        local indexLimit=cost
         local sum,prev=0,-1
         local count,expired,expiredCount,lastCostBytes=0,0,0,0
         local firstLive,lastCost
@@ -161,9 +163,14 @@ local function decode(raw, logBudget, requested, cost)
                 firstOffset=cursor
             else
                 if firstLive==nil then firstLive=t end
-                if entries then
-                    entries[#entries+1]=t
-                    entries[#entries+1]=sum-expired
+                if indexing then
+                    local prefix=sum-expired
+                    indexing[#indexing+1]=t
+                    indexing[#indexing+1]=prefix
+                    -- The eventual deficit is at most the requested cost:
+                    -- used <= capacity, so no later prefix can be needed.
+                    -- Stop indexing, not validating the physical journal.
+                    if prefix>=indexLimit then indexing=nil end
                 end
             end
             lastCost=k

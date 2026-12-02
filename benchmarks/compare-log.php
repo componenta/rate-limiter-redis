@@ -79,12 +79,20 @@ function comparisonPercentiles(array $values): array
 printf("Paired exact-log comparison: %d samples per script and case; baseline %s; current %s\n",
     $samples, sha1($baseline), sha1($current));
 
+$modes = getenv('COMPARE_LOG_WEIGHTED') === '1'
+    ? ['deny-one', 'deny-two', 'deny-eight', 'deny-half', 'deny-near-full', 'deny-full', 'append-eight', 'merge-eight', 'partial-expiry-eight']
+    : ['inspect', 'deny-one', 'deny-half', 'deny-full', 'append', 'merge', 'partial-expiry'];
+
 try {
     foreach ([1024, 8192] as $limit) {
         $policy = new SlidingWindowLogPolicy($limit, 600000);
         $window = $policy->windowMilliseconds;
-        foreach (['inspect', 'deny-one', 'deny-half', 'deny-full', 'append', 'merge', 'partial-expiry'] as $mode) {
-            $count = in_array($mode, ['append', 'merge'], true) ? $limit - 1 : $limit;
+        foreach ($modes as $mode) {
+            $count = match ($mode) {
+                'append', 'merge' => $limit - 1,
+                'append-eight', 'merge-eight' => $limit - 8,
+                default => $limit,
+            };
             $journal = [];
             for ($i = $count - 1; $i >= 0; --$i) {
                 $journal[$start - $i] = 1;
@@ -92,12 +100,15 @@ try {
             $raw = $record($policy, $journal, $start);
             $ttl = $start + $window;
             $clock->ms = match ($mode) {
-                'merge' => $start,
-                'partial-expiry' => $start + $window - intdiv($count, 2),
+                'merge', 'merge-eight' => $start,
+                'partial-expiry', 'partial-expiry-eight' => $start + $window - intdiv($count, 2),
                 default => $start + 1,
             };
             $cost = match ($mode) {
+                'deny-two' => 2,
+                'deny-eight', 'append-eight', 'merge-eight', 'partial-expiry-eight' => 8,
                 'deny-half' => intdiv($limit, 2),
+                'deny-near-full' => $limit - 1,
                 'deny-full' => $limit,
                 default => 1,
             };
@@ -169,7 +180,7 @@ try {
         }
     }
     printf("Verified %d paired responses and persisted states (including warmup); timing is not a production latency guarantee.\n",
-        14 * ($samples + 5));
+        2 * count($modes) * ($samples + 5));
 } finally {
     $transport->execute('return {tostring(redis.call("DEL",unpack(KEYS)))}', $allKeys, [], true);
     $transport->close();
