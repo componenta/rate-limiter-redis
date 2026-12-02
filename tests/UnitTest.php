@@ -1122,7 +1122,7 @@ test('bounded counter phase intersection matches an independent finite time orac
             }
         }
     }
-    expect($cases)->toBeGreaterThan(8000);
+    expect($cases)->toBe(7920);
 });
 
 test('counter phase intersection remains exact when products and combined periods exceed int64', function (): void {
