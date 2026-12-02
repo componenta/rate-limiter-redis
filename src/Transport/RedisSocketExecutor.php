@@ -148,11 +148,9 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
         }
         $slot = 0;
         if ($this->cluster) {
-            $slot = ClusterSlot::of($keys[0]);
-            for ($i = 1, $count = count($keys); $i < $count; ++$i) {
-                if (ClusterSlot::of($keys[$i]) !== $slot) {
-                    throw new UnsupportedPolicyException('Atomic Redis Cluster operation requires a single hash slot.');
-                }
+            $slot = self::commonSlot($keys);
+            if ($slot === null) {
+                throw new UnsupportedPolicyException('Atomic Redis Cluster operation requires a single hash slot.');
             }
         }
         $this->busy = true;
@@ -208,7 +206,7 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
                     $sha = false;
                     continue;
                 }
-                if (preg_match('/\A(MOVED|ASK) ([0-9]{1,5}) (\S+)\z/', $message, $parts) === 1) {
+                if (preg_match('/\A(MOVED|ASK) (0|[1-9][0-9]{0,4}) (\S+)\z/', $message, $parts) === 1) {
                     $target = $parts[3];
                     if (strrpos($target, ':') === 0) {
                         // Only ":port" means the current host. A literal
@@ -220,17 +218,17 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
                         $target = substr($node, 0, $hostEnd) . $target;
                     }
                     $target = self::normalizeNode($target);
-                    if (!$this->cluster) {
-                        // A genuine redirect rejects the command before
-                        // execution even when the caller disabled routing.
-                        // Validate its endpoint and slot before certifying
-                        // no commit; never follow it in standalone mode.
-                        if ($target !== null && (int) $parts[2] === ClusterSlot::of($keys[0])) {
+                    // Only a well-formed redirect consistent with every
+                    // declared key can establish a pre-execution rejection.
+                    // Standalone operations compute slots only on this error
+                    // path, never during ordinary request processing.
+                    $expectedSlot = $this->cluster ? $slot : self::commonSlot($keys);
+                    if ($target !== null && $expectedSlot !== null && (int) $parts[2] === $expectedSlot) {
+                        if (!$this->cluster) {
                             $this->discard($node);
                             throw new BackendFailureException('Redis Cluster redirect requires cluster mode.');
                         }
-                    } else {
-                        if ($target === null || (int) $parts[2] !== $slot || !isset($this->allowed[$target]) || $redirects >= $this->maxRedirects) {
+                        if (!isset($this->allowed[$target]) || $redirects >= $this->maxRedirects) {
                             throw new BackendFailureException('Redis Cluster redirect rejected.');
                         }
                         ++$redirects;
@@ -242,6 +240,8 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
                         }
                         continue;
                     }
+                    // Malformed or slot-inconsistent metadata cannot
+                    // certify a no-commit outcome in either mode.
                 }
                 if (str_starts_with($message, 'CROSSSLOT ')) {
                     throw new UnsupportedPolicyException('Redis rejected a cross-slot operation.');
@@ -266,6 +266,18 @@ final class RedisSocketExecutor implements RedisScriptExecutorInterface
                 ? new IndeterminateOperationException('Unexpected Redis operation response; no automatic retry.')
                 : new BackendFailureException('Unexpected Redis inspection response.');
         }
+    }
+
+    /** @param non-empty-list<string> $keys */
+    private static function commonSlot(array $keys): ?int
+    {
+        $slot = ClusterSlot::of($keys[0]);
+        for ($i = 1, $count = count($keys); $i < $count; ++$i) {
+            if (ClusterSlot::of($keys[$i]) !== $slot) {
+                return null;
+            }
+        }
+        return $slot;
     }
 
     /** @param array<array-key, mixed> $values

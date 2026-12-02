@@ -146,27 +146,62 @@ test('standalone mode rejects valid cluster redirects as known failures without 
     });
 })->with([['MOVED', true], ['ASK', true], ['MOVED', false], ['ASK', false]]);
 
-test('malformed standalone redirect metadata cannot certify a known mutation rejection', function (string $redirect, string $target, int $slotDelta): void {
+test('malformed redirect metadata cannot certify a known mutation rejection in either mode', function (bool $cluster, string $redirect, string $target, int $slotDelta, bool $canonical, bool $mutating): void {
     $key = '{standalone}:key';
     $slot = \Componenta\RateLimiter\Redis\Internal\ClusterSlot::of($key);
-    fakeRedis(static function ($connection, $listener) use ($redirect, $target, $slot, $slotDelta): void {
+    fakeRedis(static function ($connection, $listener) use ($redirect, $target, $slot, $slotDelta, $canonical): void {
         readCommand($connection);
-        fwrite($connection, "-$redirect " . ($slot + $slotDelta) . " $target\r\n");
+        $reported = (string) (($slot + $slotDelta) % 16384);
+        if (!$canonical) {
+            $reported = '0' . $reported;
+        }
+        fwrite($connection, "-$redirect $reported $target\r\n");
         $read = [$connection, $listener];
         $write = $except = null;
         if (stream_select($read, $write, $except, 2) !== 1 || $read[0] !== $connection
             || fread($connection, 1) !== '' || !feof($connection)) {
             throw new RuntimeException('Malformed redirect did not close the connection without replay.');
         }
-    }, static function (RedisSocketExecutor $executor) use ($key): void {
-        expect(fn () => $executor->execute('return {}', [$key], [], true))
-            ->toThrow(IndeterminateOperationException::class);
-    });
+    }, static function (RedisSocketExecutor $executor) use ($key, $mutating): void {
+        expect(fn () => $executor->execute('return {}', [$key], [], $mutating))
+            ->toThrow($mutating ? IndeterminateOperationException::class : BackendFailureException::class);
+    }, options: ['cluster' => $cluster]);
 })->with([
-    ['MOVED', '127.0.0.1:6379', 1],
-    ['ASK', '127.0.0.1:0', 0],
-    ['MOVED', 'invalid/host:6379', 0],
+    [false, 'MOVED', '127.0.0.1:6379', 1, true, true],
+    [true, 'MOVED', '127.0.0.1:6379', 1, true, true],
+    [false, 'ASK', '127.0.0.1:0', 0, true, true],
+    [true, 'ASK', '127.0.0.1:0', 0, true, true],
+    [false, 'MOVED', 'invalid/host:6379', 0, true, true],
+    [true, 'MOVED', 'invalid/host:6379', 0, true, true],
+    [false, 'ASK', '127.0.0.1:6379', 0, false, true],
+    [true, 'ASK', '127.0.0.1:6379', 0, false, true],
+    [false, 'MOVED', '127.0.0.1:6379', 1, true, false],
+    [true, 'ASK', '127.0.0.1:0', 0, true, false],
 ]);
+
+test('standalone redirect validation covers every key in a multi-key operation', function (string $redirect, bool $sameSlot): void {
+    $script = 'return {"ok"}';
+    $keys = ['{one}:a', $sameSlot ? '{one}:b' : '{two}:b'];
+    $slot = \Componenta\RateLimiter\Redis\Internal\ClusterSlot::of($keys[0]);
+    expect(\Componenta\RateLimiter\Redis\Internal\ClusterSlot::of($keys[1]) === $slot)->toBe($sameSlot);
+
+    fakeRedisPair(static function ($listeners, $nodes) use ($redirect, $script, $keys, $slot): void {
+        $seed = acceptClusterPeer($listeners[0]);
+        requireRedisCommand($seed, ['EVALSHA', sha1($script), '2', ...$keys]);
+        fwrite($seed, "-$redirect $slot {$nodes[1]}\r\n");
+        $read = [$seed, ...$listeners];
+        $write = $except = null;
+        if (stream_select($read, $write, $except, 2) !== 1 || $read[0] !== $seed
+            || fread($seed, 1) !== '' || !feof($seed)) {
+            throw new RuntimeException('Client followed a redirect or kept a rejected standalone connection.');
+        }
+        fclose($seed);
+    }, static function ($nodes) use ($script, $keys, $sameSlot): void {
+        $executor = new RedisSocketExecutor($nodes[0]);
+        expect(fn () => $executor->execute($script, $keys, [], true))
+            ->toThrow($sameSlot ? BackendFailureException::class : IndeterminateOperationException::class);
+    });
+})->with([['MOVED', true], ['MOVED', false], ['ASK', true], ['ASK', false]]);
 
 test('confirmed server rejection is not an indeterminate mutation or retry', function (string $reply): void {
     fakeRedis(static function ($connection, $listener) use ($reply): void {
@@ -576,7 +611,8 @@ test('cluster redirect target allowlist slot and redirect budget are enforced be
         $executor=new RedisSocketExecutor($nodes[0],cluster:true,
             clusterNodes:$scenario==='not-allowed'?[]:$nodes,
             maxRedirects:$scenario==='budget'?0:5,commandTimeout:1.0);
-        expect(fn()=> $executor->execute($script,['{key}:a'],[],true))->toThrow(BackendFailureException::class);
+        expect(fn()=> $executor->execute($script,['{key}:a'],[],true))
+            ->toThrow($scenario === 'wrong-slot' ? IndeterminateOperationException::class : BackendFailureException::class);
     });
 })->with(['not-allowed','wrong-slot','budget']);
 
