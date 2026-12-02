@@ -1607,3 +1607,106 @@ test('near-full exact log retries cover maximum decimal fields and threshold bou
         $transport->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
     }
 });
+
+
+test('near-full suffix retries preserve atomic denial, read budgets and exact accepted bytes after earlier denials', function (): void {
+    [$backend, $clock, $transport, $space] = logBudgetFixture(128, 129);
+    $last = $clock->ms;
+    $policy = new SlidingWindowLogPolicy(512, 128);
+    $near = RateLimitCharge::from('suffix-batch', 'near', $policy, 504);
+    $early = RateLimitCharge::from('suffix-batch', 'early', new FixedWindowPolicy(1, 10));
+    $small = RateLimitCharge::from('suffix-batch', 'small', new SlidingWindowLogPolicy(4, 128));
+    $fresh = RateLimitCharge::from('suffix-batch', 'fresh', new FixedWindowPolicy(3, 30));
+    $charges = [$early, $fresh, $small, $near];
+    $redisKey = $space->key($near->key);
+    $fields = ['1', 'log', $policy->fingerprint, '512', '128', '0', (string) $last, (string) ($last + 128)];
+    for ($i = 127; $i >= 0; --$i) {
+        array_push($fields, (string) ($last - $i), '4');
+    }
+    $write = static function (array $fields) use ($transport, $redisKey, $last): void {
+        expect($transport->execute(
+            'redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',
+            [$redisKey], [implode('|', $fields), (string) ($last + 128)], true,
+        ))->toBe(['ok']);
+    };
+    $restricted = new RedisAtomicBackend(new ControlledRedisClock($transport, $clock), $space,
+        new RedisBackendOptions(maxLogEntries: 128, maxBatchLogEntries: 128));
+    $snapshot = static fn ($s): array => [$s->limit, $s->remaining, $s->resetAfterMilliseconds];
+
+    try {
+        $write($fields);
+        expect($backend->consume($early->key, $early->policy, 1)->accepted)->toBeTrue();
+        expect($backend->consume($small->key, $small->policy, 1)->accepted)->toBeTrue();
+        $clock->ms = $last + 1;
+        $before = logBudgetState($transport, $space, $charges);
+
+        // A physically retained expired prefix still counts toward read
+        // work. The exact 129-pair budget permits an ordinary denial;
+        // the smaller budget must fail even after the first fixed denial.
+        expect(fn () => $restricted->consumeMany(new RateLimitBatch(...$charges)))
+            ->toThrow(\Componenta\RateLimiter\Exception\BackendCapacityException::class);
+        expect(logBudgetState($transport, $space, $charges))->toBe($before);
+
+        $expected = [
+            $early->key->digest => [1, 0, 9],
+            $fresh->key->digest => [3, 3, 0],
+            $small->key->digest => [4, 3, 127],
+            $near->key->digest => [512, 4, 127],
+        ];
+        foreach ([$charges, array_reverse($charges), [$fresh, $early, $near, $small]] as $ordered) {
+            $result = $backend->consumeMany(new RateLimitBatch(...$ordered));
+            expect([$result->accepted, $result->retryAfterMilliseconds])->toBe([false, 125]);
+            expect(array_map($snapshot, $result->snapshots))->toBe(
+                array_map(static fn (RateLimitCharge $c): array => $expected[$c->key->digest], $ordered),
+            );
+            expect(logBudgetState($transport, $space, $charges))->toBe($before);
+        }
+
+        // Even when a prior bucket denied and no write payload is needed,
+        // both an expired first pair and the last pair must be validated.
+        foreach ([9, array_key_last($fields)] as $position) {
+            $corrupt = $fields;
+            $corrupt[$position] = '0';
+            $write($corrupt);
+            $damaged = logBudgetState($transport, $space, $charges);
+            expect(fn () => $backend->consumeMany(new RateLimitBatch(...$charges)))
+                ->toThrow(\Componenta\RateLimiter\Exception\InvalidStoredStateException::class);
+            expect(logBudgetState($transport, $space, $charges))->toBe($damaged);
+        }
+        $write($fields);
+        expect(logBudgetState($transport, $space, $charges))->toBe($before);
+
+        // The near-full charge is still ineligible one millisecond before
+        // its exact retry. All other eligible debits must remain unspent.
+        $clock->ms = $last + 125;
+        $result = $backend->consumeMany(new RateLimitBatch(...$charges));
+        expect([$result->accepted, $result->retryAfterMilliseconds])->toBe([false, 1]);
+        expect(array_map($snapshot, $result->snapshots))->toBe([
+            [1, 1, 0], [3, 3, 0], [4, 3, 3], [512, 500, 3],
+        ]);
+        expect(logBudgetState($transport, $space, $charges))->toBe($before);
+
+        $clock->ms = $last + 126;
+        $result = $backend->consumeMany(new RateLimitBatch(...$charges));
+        expect([$result->accepted, $result->retryAfterMilliseconds])->toBe([true, 0]);
+        expect(array_map($snapshot, $result->snapshots))->toBe([
+            [1, 0, 10], [3, 2, 30], [4, 2, 128], [512, 0, 128],
+        ]);
+
+        // The exact validated surviving suffix must be reused, not the
+        // original physical prefix or a reconstructed retry index.
+        $now = $clock->ms;
+        $deadline = (string) ($now + 128);
+        $expectedNear = implode('|', [
+            '1', 'log', $policy->fingerprint, '512', '128', '0', (string) $now, $deadline,
+            (string) ($last - 1), '4', (string) $last, '4', (string) $now, '504',
+        ]);
+        $state = logBudgetState($transport, $space, $charges);
+        expect(array_slice($state, -2))->toBe([sha1($expectedNear), $deadline]);
+        foreach ([1, 3, 5, 7] as $at) {
+            expect($state[$at])->toBe($deadline);
+        }
+    } finally {
+        cleanLogBudget($transport, $space, $charges);
+    }
+});
