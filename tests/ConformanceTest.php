@@ -382,8 +382,8 @@ test('curated Lua mutants are rejected by deterministic reference traces', funct
 })->with([
     ['fixed','after,afterReset,payload=rem-k,start+w-now,{start,used+k}',
         'after,afterReset,payload=rem-k,start+w-now,{start,math.min(c,used+k+1)}'],
-    ['log','now-entries[first]>=w','now-entries[first]>w'],
-    ['log','dec(entries[i+1]+k)','dec(entries[i+1])'],
+    ['log','if t<=cutoff then','if t<cutoff then'],
+    ['log','dec(entries[#entries]+k)','dec(entries[#entries])'],
     ['counter','local free=(c-cur)*w-prev*b','local free=(c-cur)*w-prev*w'],
     ['token','debt=s.debt-elapsed*w','debt=s.debt'],
     ['gcra','debt=s.debt-elapsed*w','debt=s.debt'],
@@ -940,9 +940,9 @@ test('targeted Lua journal budget mutations change an independently asserted tra
     ['expired', 'capacity', 'if now >= s.expiry then return nil,n,count,nil end', 'if now >= s.expiry then return nil,n,0,nil end'],
     ['fresh', 'capacity', 'if count>maxLog or count>maxBatchLog-totalLogWrite then', 'if count>maxLog then'],
     ['fresh', 'capacity', 'totalLogWrite=totalLogWrite+count', 'totalLogWrite=totalLogWrite'],
-    ['coalesce', 'accepted', 'local count=(#entries-first+1)/2+(merged and 0 or 1)', 'local count=(#entries-first+1)/2+1'],
-    ['append', 'capacity', 'local count=(#entries-first+1)/2+(merged and 0 or 1)', 'local count=(#entries-first+1)/2'],
-    ['prune', 'accepted', 'local count=(#entries-first+1)/2+(merged and 0 or 1)', 'local count=#entries/2+(merged and 0 or 1)'],
+    ['coalesce', 'accepted', 'local count=#entries/2+(merged and 0 or 1)', 'local count=#entries/2+1'],
+    ['append', 'capacity', 'local count=#entries/2+(merged and 0 or 1)', 'local count=#entries/2'],
+    ['prune', 'accepted', 'local count=#entries/2+(merged and 0 or 1)', 'local count=(s and s.logCount or 0)+(merged and 0 or 1)'],
 ]);
 
 test('exhausted read budget never examines an invalid journal suffix or changes either bucket', function (): void {
@@ -1188,5 +1188,76 @@ test('atomic counter snapshots observe the same aligned boundary across window r
             ->toBe([[0, 200], [1, 200]]);
     } finally {
         cleanLogBudget($transport, $space, $charges);
+    }
+});
+
+
+test('optimized exact-log transitions preserve canonical bytes and deadlines across weighted expiry and coalescing', function (): void {
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '') {
+        test()->markTestSkipped('Requires real Redis.');
+    }
+    $clock = new TestClock();
+    $clock->ms = (int) (microtime(true) * 1000) + 600000;
+    $transport = new RedisSocketExecutor($endpoint);
+    $executor = new ControlledRedisClock($transport, $clock);
+    $space = new RedisKeyspace('log-wire-equivalence:' . bin2hex(random_bytes(12)));
+    $backend = new RedisBackend($executor, $space);
+    $policy = new SlidingWindowLogPolicy(100, 31);
+    $key = BucketKey::from('log-wire', 'weighted');
+    $redisKey = $space->key($key);
+    $capture = static fn (): array => $transport->execute(
+        'local raw=redis.call("GET",KEYS[1]); return {raw and redis.sha1hex(raw) or "absent",string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}',
+        [$redisKey], [], false,
+    );
+    $random = new Random\Randomizer(new Random\Engine\Mt19937(617799));
+    $journal = [];
+    try {
+        for ($i = 0; $i < 700; ++$i) {
+            $clock->ms += $i % 5 === 0 ? 0 : $random->getInt(0, 12);
+            $cost = $random->getInt(1, 100);
+            $before = $capture();
+            // The reference keeps an independent map of timestamp => cost.
+            // Expired entries affect neither quota nor retry, but inspection
+            // and rejection must leave the physical record untouched.
+            $live = array_filter($journal, static fn (int $at): bool => $clock->ms - $at < 31, ARRAY_FILTER_USE_KEY);
+            $remaining = 100 - array_sum($live);
+            $reset = $live === [] ? 0 : array_key_last($live) + 31 - $clock->ms;
+            $snapshot = $backend->inspect($key, $policy);
+            expect([$snapshot->remaining, $snapshot->resetAfterMilliseconds])->toBe([$remaining, $reset]);
+            expect($capture())->toBe($before);
+
+            $result = $backend->consume($key, $policy, $cost);
+            if ($cost > $remaining) {
+                $needed = $cost - $remaining;
+                $retry = 0;
+                foreach ($live as $at => $weight) {
+                    $needed -= $weight;
+                    if ($needed <= 0) {
+                        $retry = $at + 31 - $clock->ms;
+                        break;
+                    }
+                }
+                expect([$result->accepted, $result->snapshot->remaining, $result->snapshot->resetAfterMilliseconds, $result->retryAfterMilliseconds])
+                    ->toBe([false, $remaining, $reset, $retry]);
+                expect($capture())->toBe($before);
+            } else {
+                $journal = $live;
+                $journal[$clock->ms] = ($journal[$clock->ms] ?? 0) + $cost;
+                $fields = ['1', 'log', $policy->fingerprint, '100', '31', '0', (string) $clock->ms, (string) ($clock->ms + 31)];
+                foreach ($journal as $at => $weight) {
+                    $fields[] = (string) $at;
+                    $fields[] = (string) $weight;
+                }
+                expect([$result->accepted, $result->snapshot->remaining, $result->snapshot->resetAfterMilliseconds, $result->retryAfterMilliseconds])
+                    ->toBe([true, $remaining - $cost, 31, 0]);
+                expect($capture())->toBe([sha1(implode('|', $fields)), (string) ($clock->ms + 31)]);
+            }
+        }
+        // Reset validates the record without materializing its journal.
+        $backend->reset($key, $policy);
+        expect($capture())->toBe(['absent', '-2']);
+    } finally {
+        $transport->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
     }
 });

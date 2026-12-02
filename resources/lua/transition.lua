@@ -115,29 +115,59 @@ local function decode(raw, logBudget)
     local s = {p=p,last=last,expiry=expiry}
     local c, w = p.c, p.p
     if p.a == "log" then
-        local entries, sum, prev = {}, 0, -1
+        local entries=op=="consume" and {} or nil
+        local sum,prev=0,-1
+        local count,expired,lastCostBytes=0,0,0
         local intrinsicLimit=math.min(c,w)
+        local cutoff=now-w
+        -- Keep the byte offset of the first surviving pair. The header
+        -- and each pair have canonical pipe delimiters; all bytes are
+        -- still validated before a surviving suffix can be reused.
+        local firstOffset=1
+        for i=1,8 do firstOffset=firstOffset+#v[i]+1 end
         for timestamp in fields do
-            local count=#entries/2
             if count>=intrinsicLimit then return nil, "state" end
             -- Existing journals may have been written with a higher
-            -- per-policy admission limit. Bound actual decoding work by
-            -- the remaining aggregate budget, even for one bucket.
+            -- per-policy admission limit. Count every physical pair,
+            -- including the expired prefix and logically expired state.
             if count>=logBudget then return nil, "capacity" end
             local cost=fields()
-            local t,k = number(timestamp), number(cost)
+            local t=number(timestamp)
+            local k
+            -- Common positive single-digit weights need neither a
+            -- pattern match nor a decimal-to-number conversion.
+            if cost and #cost==1 then
+                local digit=string.byte(cost)-48
+                if digit>=1 and digit<=9 then k=digit end
+            else
+                k=number(cost)
+            end
             if t == nil or t <= prev or t > last or last-t >= w or not positive(k) or k > c-sum then
                 return nil, "state"
             end
-            entries[#entries+1]=t
-            entries[#entries+1]=k
-            v[#v+1]=timestamp
-            v[#v+1]=cost
+            count=count+1
             sum,prev=sum+k,t
+            if t<=cutoff then
+                expired=expired+k
+                firstOffset=firstOffset+#timestamp+#cost+2
+            elseif entries then
+                entries[#entries+1]=t
+                entries[#entries+1]=k
+            end
+            lastCostBytes=#cost
         end
         if prev ~= last or expiry ~= last+w then return nil, "state" end
-        s.entries=entries
-        s.fields=v -- canonical decimal strings; reuse them when persisting the suffix
+        s.logCount=count
+        s.logRemaining=c-(sum-expired)
+        -- Inspection and reset need no per-entry arrays or retained
+        -- payload. A consume retains numeric live pairs for exact retry
+        -- calculation, plus a reference to the original validated bytes.
+        if entries then
+            s.entries=entries
+            s.raw=raw
+            s.firstOffset=firstOffset
+            s.lastCostBytes=lastCostBytes
+        end
     else
         local a=number(fields())
         if p.a == "fixed" then
@@ -196,6 +226,9 @@ end
 
 local function encode(p, payload, expiry)
     local fields={"1",p.a,p.f,dec(p.c),dec(p.p),dec(p.q),dec(now),dec(expiry)}
+    if type(payload)=="string" then
+        return table.concat(fields,"|").."|"..payload
+    end
     for _,v in ipairs(payload) do
         fields[#fields+1]=type(v)=="string" and v or dec(v)
     end
@@ -221,7 +254,7 @@ local function read(key, budget, logBudget)
     if type(raw)~="string" or #raw~=n then return nil,0,0,"state" end
     local s,e=decode(raw,logBudget)
     if not s then return nil,0,0,e end
-    local count=s.entries and #s.entries/2 or 0
+    local count=s.logCount or 0
     local ttl=redis.pcall("PEXPIRETIME",key)
     if type(ttl)=="table" and ttl.err then return nil,0,0,"backend" end
     if type(ttl)~="number" or ttl<s.expiry or ttl>M then return nil,0,0,"state" end
@@ -245,22 +278,23 @@ local function plan(p,s,k)
             retry=0
         else retry=reset end
     elseif p.a=="log" then
+        rem=s and s.logRemaining or c
+        reset=s and s.expiry-now or 0
+        if op=="inspect" then return {rem=rem,reset=reset} end
         local entries=s and s.entries or {}
-        local first,sum=1,0
-        while first<=#entries and now-entries[first]>=w do first=first+2 end
-        for i=first,#entries,2 do sum=sum+entries[i+1] end
-        rem=c-sum
-        reset=first>#entries and 0 or entries[#entries-1]+w-now
         if k<=rem then
-            -- Do not copy a journal for inspect or a speculative batch member.
-            -- Materialize the accepted payload only after every member accepts.
+            -- Materialize the accepted payload only after every member
+            -- accepts and the aggregate output entry budget is checked.
             after,afterReset,retry=rem-k,w,0
-            local merged=#entries>=first and entries[#entries-1]==now
-            local count=(#entries-first+1)/2+(merged and 0 or 1)
-            payload={entries=entries,fields=s and s.fields or {},first=first,cost=k,count=count,merged=merged}
+            local merged=s and s.last==now
+            local count=#entries/2+(merged and 0 or 1)
+            payload={state=s,cost=k,count=count,merged=merged}
+        elseif k==c then
+            -- The full capacity is available only after the final live pair.
+            retry=reset
         else
             local needed=k-rem
-            for i=first,#entries,2 do
+            for i=1,#entries,2 do
                 if needed<=entries[i+1] then retry=entries[i]+w-now; break end
                 needed=needed-entries[i+1]
             end
@@ -320,19 +354,15 @@ end
 
 local function acceptedLogPayload(plan)
     local log=plan.payload
-    local entries,first,k,fields=log.entries,log.first,log.cost,log.fields
-    local result={}
-    local last=#entries-1
-    local merged=log.merged
-    for i=first,last,2 do
-        result[#result+1]=fields[i+8]
-        result[#result+1]=(merged and i==last) and dec(entries[i+1]+k) or fields[i+9]
+    local s,k=log.state,log.cost
+    if not s then return dec(now).."|"..dec(k) end
+    -- The complete record has already passed canonical validation.
+    -- Copy only its surviving suffix and format the new/changed pair.
+    if log.merged then
+        local entries=s.entries
+        return string.sub(s.raw,s.firstOffset,#s.raw-s.lastCostBytes)..dec(entries[#entries]+k)
     end
-    if not merged then
-        result[#result+1]=dec(now)
-        result[#result+1]=dec(k)
-    end
-    return result
+    return string.sub(s.raw,s.firstOffset).."|"..dec(now).."|"..dec(k)
 end
 
 local plans,totalRead,totalLogRead,maxRetry = {},0,0,0
