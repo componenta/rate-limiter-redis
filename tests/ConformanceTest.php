@@ -1710,3 +1710,37 @@ test('near-full suffix retries preserve atomic denial, read budgets and exact ac
         cleanLogBudget($transport, $space, $charges);
     }
 });
+
+
+test('different aligned windows share one actual Redis observation across repeated rollovers', function (): void {
+    [$backend, $clock, $transport, $space] = logBudgetFixture(1024, 4096);
+    $windows = [7, 60, 100, 101, 128, 240];
+    $charges = array_map(static fn (int $window): RateLimitCharge => RateLimitCharge::from(
+        'mixed-clock-phase', (string) $window, new SlidingWindowCounterPolicy(3, $window), 2,
+    ), $windows);
+    $memory = new InMemoryBackend($clock, count($charges), 1024);
+    try {
+        foreach ([0, 0, 1, 6, 53, 40, 1, 27, 112, 240, 1, 300, 0, 701] as $advance) {
+            $clock->ms += $advance;
+            $ordered = $advance % 2 === 0 ? $charges : array_reverse($charges);
+            $batch = new RateLimitBatch(...$ordered);
+            $before = logBudgetState($transport, $space, $charges);
+            $expected = $memory->consumeMany($batch);
+            $actual = $backend->consumeMany($batch);
+            expect(serialize($actual))->toBe(serialize($expected));
+            foreach ($ordered as $i => $charge) {
+                $s = $actual->snapshots[$i];
+                $window = $charge->policy->windowMilliseconds;
+                if ($s->resetAfterMilliseconds > 0) {
+                    $boundary = $window - $clock->ms % $window;
+                    expect($s->resetAfterMilliseconds === $boundary || $s->resetAfterMilliseconds === $window + $boundary)->toBeTrue();
+                }
+            }
+            if (!$actual->accepted) {
+                expect(logBudgetState($transport, $space, $charges))->toBe($before);
+            }
+        }
+    } finally {
+        cleanLogBudget($transport, $space, $charges);
+    }
+});

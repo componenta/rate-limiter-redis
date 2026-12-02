@@ -82,6 +82,18 @@ final class Engine
                 }
                 $snapshots[] = $snapshot;
             }
+            // Different window durations still share one authoritative
+            // observation. Only a multi-duration nonempty counter batch
+            // needs the more general (bounded) congruence intersection.
+            if (count($counterBoundaries) > 1) {
+                $maximumTime = 4503599627370495;
+                foreach ($charges as $charge) {
+                    $maximumTime = min($maximumTime, 4503599627370495 - self::horizon($charge));
+                }
+                if (!CounterClockPhase::compatible($counterBoundaries, $maximumTime)) {
+                    throw new \UnexpectedValueException('Counter snapshots admit no shared aligned observation within the time horizon.');
+                }
+            }
             if (!$accepted && ($maxRetry === 0 || $retry > $maxRetry || $retry < $minRetry)) {
                 throw new \UnexpectedValueException('Impossible denied quota.');
             }

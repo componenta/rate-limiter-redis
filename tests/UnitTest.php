@@ -921,7 +921,9 @@ test('denied counter snapshots compare both current and previous windows without
     [80, 3, 80, 100, true],   // Both previous-only.
     [80, 3, 79, 100, false],
     [80, 5, 0, 100, true],    // An empty bucket has no observable phase.
-    [80, 3, 80, 50, true],    // Different window durations.
+    [80, 3, 80, 50, true],    // Different but compatible window durations.
+    [80, 3, 81, 50, false],   // Different durations, incompatible phase.
+    [180, 3, 99, 60, false],
 ]);
 
 test('script source preserves exact bytes and maps missing or empty resources to backend failures', function (): void {
@@ -1061,4 +1063,106 @@ test('common cluster slot accepts exact shared materials and true collisions whi
         }
     }
     expect(true)->toBeTrue();
+});
+
+
+test('different aligned counter durations must expose compatible phases for both accepted and denied batches', function (): void {
+    $executor = new RecordingExecutor();
+    $backend = new RedisAtomicBackend($executor);
+    $a = RateLimitCharge::from('phase', 'a', new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(4, 100));
+    $b = RateLimitCharge::from('phase', 'b', new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(4, 60));
+    $c = RateLimitCharge::from('phase', 'c', new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(4, 7));
+    // The genuine common instant 20 has boundaries 80, 40 and 1.
+    foreach ([true, false] as $accepted) {
+        foreach ([40, 39, 41] as $boundary) {
+            $rows = [
+                [$a, $accepted ? '3' : '0', '180'],
+                [$b, '3', (string) (60 + $boundary)],
+                [$c, '3', '8'],
+            ];
+            foreach ([$rows, array_reverse($rows), [$rows[1], $rows[2], $rows[0]]] as $ordered) {
+                $charges = array_column($ordered, 0);
+                $executor->reply = ['ok', $accepted ? '1' : '0', $accepted ? '0' : '105'];
+                foreach ($ordered as [, $remaining, $reset]) {
+                    array_push($executor->reply, $remaining, $reset);
+                }
+                $batch = new RateLimitBatch(...$charges);
+                if ($boundary === 40) {
+                    expect($backend->consumeMany($batch)->accepted)->toBe($accepted);
+                } else {
+                    expect(fn () => $backend->consumeMany($batch))->toThrow(IndeterminateOperationException::class);
+                }
+            }
+        }
+    }
+});
+
+test('bounded counter phase intersection matches an independent finite time oracle', function (): void {
+    $cases = 0;
+    for ($a = 1; $a <= 9; ++$a) {
+        for ($b = $a + 1; $b <= 10; ++$b) {
+            for ($x = 1; $x <= $a; ++$x) {
+                for ($y = 1; $y <= $b; ++$y) {
+                    $bounds = [$a => $x, $b => $y];
+                    foreach ([0, 1, 7, 23, 60, 101] as $maximum) {
+                        $possible = false;
+                        for ($now = 0; $now <= $maximum; ++$now) {
+                            if ($a - $now % $a === $x && $b - $now % $b === $y) {
+                                $possible = true;
+                                break;
+                            }
+                        }
+                        if (\Componenta\RateLimiter\Redis\Internal\CounterClockPhase::compatible($bounds, $maximum) !== $possible
+                            || \Componenta\RateLimiter\Redis\Internal\CounterClockPhase::compatible(array_reverse($bounds, true), $maximum) !== $possible) {
+                            throw new RuntimeException('Counter congruences diverged from finite time enumeration.');
+                        }
+                        ++$cases;
+                    }
+                }
+            }
+        }
+    }
+    expect($cases)->toBeGreaterThan(8000);
+});
+
+test('counter phase intersection remains exact when products and combined periods exceed int64', function (): void {
+    $m = 4503599627370495;
+    // Large coprime windows: their LCM and the intermediate modular
+    // products exceed int64. Generate known solutions from exact times.
+    foreach ([0, 1, 123456789012345, $m - 1, $m] as $now) {
+        $bounds = [];
+        foreach ([1000000007, 1000000000039, 1000000000061, 1500000000000001, 1500000000000007, 13] as $window) {
+            $bounds[$window] = $window - $now % $window;
+        }
+        foreach ([$bounds, array_reverse($bounds, true)] as $ordered) {
+            expect(\Componenta\RateLimiter\Redis\Internal\CounterClockPhase::compatible($ordered, $now))->toBeTrue();
+            if ($now > 0) {
+                expect(\Componenta\RateLimiter\Redis\Internal\CounterClockPhase::compatible($ordered, $now - 1))->toBeFalse();
+            }
+            $changed = $ordered;
+            $changed[13] = $bounds[13] === 13 ? 12 : $bounds[13] + 1;
+            expect(\Componenta\RateLimiter\Redis\Internal\CounterClockPhase::compatible($changed, $m))->toBeFalse();
+        }
+    }
+
+    // Coprime windows have an unrestricted CRT solution, but no such
+    // observation may exceed M minus the greatest requested horizon.
+    $executor = new RecordingExecutor();
+    $backend = new RedisAtomicBackend($executor, options: new RedisBackendOptions(maxRecoveryHorizonMilliseconds: $m));
+    $a = RateLimitCharge::from('phase', 'large-a', new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(1, 1000000000039));
+    $b = RateLimitCharge::from('phase', 'large-b', new \Componenta\RateLimiter\Policy\SlidingWindowCounterPolicy(1, 1000000000061));
+    $bound = $m - 2 * $b->policy->windowMilliseconds;
+    foreach ([$bound, $bound + 1] as $now) {
+        $reply = ['ok', '1', '0'];
+        foreach ([$a, $b] as $charge) {
+            $w = $charge->policy->windowMilliseconds;
+            array_push($reply, '0', (string) (2 * $w - $now % $w));
+        }
+        $executor->reply = $reply;
+        if ($now === $bound) {
+            expect($backend->consumeMany(new RateLimitBatch($a, $b))->accepted)->toBeTrue();
+        } else {
+            expect(fn () => $backend->consumeMany(new RateLimitBatch($a, $b)))->toThrow(IndeterminateOperationException::class);
+        }
+    }
 });
