@@ -1360,7 +1360,7 @@ test('weighted retry index retains only the necessary prefix and still validates
     $probe = substr($source, 0, $end) . <<<'LUA'
 local p=policy(ARGV[7],ARGV[8],number(ARGV[9]),number(ARGV[10]),number(ARGV[11]))
 local cost=number(ARGV[12])
-local s,e=decode(redis.call("GET",KEYS[1]),maxBatchLog,p,cost)
+local s,e=decode(redis.call("GET",KEYS[1]),maxBatchLog,p,cost,true)
 if not s then return {"error",e} end
 local entries=s.entries
 return {"ok",dec(s.logCount),dec(s.liveCount),dec(entries and #entries/2 or 0),
@@ -1434,5 +1434,90 @@ LUA;
         expect(logBudgetState($transport, $space, [$charge]))->toBe($before);
     } finally {
         cleanLogBudget($transport, $space, [$charge]);
+    }
+});
+
+
+test('a denied mixed batch releases debit plans but continues validating and computing retry', function (): void {
+    [$backend, $clock, $transport, $space] = logBudgetFixture(1024, 4096);
+    $source = file_get_contents(__DIR__ . '/../resources/lua/transition.lua');
+    if ($source === false) {
+        throw new LogicException('Missing production Lua script.');
+    }
+    // Probe the actual production path before the final response/write stage.
+    // These are resource/ownership assertions, not a second implementation.
+    $needle = 'local accepted=maxRetry==0';
+    if (substr_count($source, $needle) !== 1) {
+        throw new LogicException('Missing production planning boundary.');
+    }
+    $probe = str_replace($needle, <<<'LUA'
+if maxRetry>0 then
+    for _,p in ipairs(plans) do
+        if p.payload~=nil or p.after~=nil or p.afterReset~=nil then
+            return {"error","state"}
+        end
+    end
+end
+local accepted=maxRetry==0
+LUA, $source);
+    $executor = new ControlledRedisClock($transport, $clock);
+    $clock->ms += (20 - $clock->ms % 20) % 20;
+    $policies = [
+        new FixedWindowPolicy(1, 100),
+        new FixedWindowPolicy(10, 100),
+        new SlidingWindowLogPolicy(10, 100),
+        new SlidingWindowCounterPolicy(10, 20),
+        new TokenBucketPolicy(10, 1, 10),
+        new GcraPolicy(10, 1, 10),
+        new SlidingWindowLogPolicy(4, 200),
+    ];
+    $charges = [];
+    foreach ($policies as $i => $policy) {
+        $charges[] = new RateLimitCharge(BucketKey::from('discard-plan', (string) $i), $policy, $i === 6 ? 4 : 1);
+    }
+    try {
+        expect($backend->consume($charges[0]->key, $policies[0], 1)->accepted)->toBeTrue();
+        expect($backend->consume($charges[2]->key, $policies[2], 2)->accepted)->toBeTrue();
+        expect($backend->consume($charges[6]->key, $policies[6], 4)->accepted)->toBeTrue();
+        $clock->ms += 1;
+        $before = logBudgetState($transport, $space, $charges);
+        foreach ([
+            $charges,
+            array_reverse($charges),
+            [$charges[1], $charges[2], $charges[0], ...array_slice($charges, 3)],
+        ] as $ordered) {
+            $keys = [];
+            $args = ['consume', '1024', '65536', '1048576', '86400000', '4096'];
+            $expected = ['ok', '0', '199'];
+            foreach ($ordered as $charge) {
+                $p = $charge->policy;
+                $keys[] = $space->key($charge->key);
+                $snapshot = $backend->inspect($charge->key, $p);
+                $expected[] = (string) $snapshot->remaining;
+                $expected[] = (string) $snapshot->resetAfterMilliseconds;
+                [$algorithm, $period, $rate] = match (true) {
+                    $p instanceof FixedWindowPolicy => ['fixed', $p->windowMilliseconds, 0],
+                    $p instanceof SlidingWindowLogPolicy => ['log', $p->windowMilliseconds, 0],
+                    $p instanceof SlidingWindowCounterPolicy => ['counter', $p->windowMilliseconds, 0],
+                    $p instanceof TokenBucketPolicy => ['token', $p->refillTokens, $p->refillPeriodMilliseconds],
+                    $p instanceof GcraPolicy => ['gcra', $p->refillTokens, $p->refillPeriodMilliseconds],
+                };
+                array_push($args, $algorithm, $p->fingerprint, (string) $p->capacity, (string) $period, (string) $rate, (string) $charge->cost);
+            }
+            expect($executor->execute($probe, $keys, $args, true))->toBe($expected);
+            $result = $backend->consumeMany(new RateLimitBatch(...$ordered));
+            expect([$result->accepted, $result->retryAfterMilliseconds])->toBe([false, 199]);
+            expect(logBudgetState($transport, $space, $charges))->toBe($before);
+        }
+
+        // A corrupt late journal is still validated after an earlier denial.
+        $logKey = $space->key($charges[2]->key);
+        expect($transport->execute('local raw=redis.call("GET",KEYS[1]); redis.call("SET",KEYS[1],string.sub(raw,1,-2).."0","KEEPTTL"); return {"ok"}', [$logKey], [], true))->toBe(['ok']);
+        $damaged = logBudgetState($transport, $space, $charges);
+        expect(fn () => $backend->consumeMany(new RateLimitBatch(...$charges)))
+            ->toThrow(\Componenta\RateLimiter\Exception\InvalidStoredStateException::class);
+        expect(logBudgetState($transport, $space, $charges))->toBe($damaged);
+    } finally {
+        cleanLogBudget($transport, $space, $charges);
     }
 });

@@ -95,7 +95,7 @@ end
 -- aggregate entry budget while iterating, not after decoding a whole journal.
 -- A malformed unexamined suffix cannot be certified when the work budget
 -- is exhausted; return capacity instead of risking unbounded validation.
-local function decode(raw, logBudget, requested, cost)
+local function decode(raw, logBudget, requested, cost, prepareDebit)
     local wire = raw .. "|"
     local fields = string.gmatch(wire, "([^|]*)|")
     local v = {}
@@ -186,10 +186,12 @@ local function decode(raw, logBudget, requested, cost)
             s.entries=entries
             s.liveCount=count-expiredCount
             s.firstLive=firstLive
-            s.raw=raw
-            s.firstOffset=firstOffset
-            s.lastCost=lastCost
-            s.lastCostBytes=lastCostBytes
+            if prepareDebit then
+                s.raw=raw
+                s.firstOffset=firstOffset
+                s.lastCost=lastCost
+                s.lastCostBytes=lastCostBytes
+            end
         end
     else
         local a=number(fields())
@@ -260,7 +262,7 @@ end
 
 -- Return the number of physically decoded entries even when the record is
 -- logically expired: CPU work has already been spent reading that journal.
-local function read(key, budget, logBudget, requested, cost)
+local function read(key, budget, logBudget, requested, cost, prepareDebit)
     local n=redis.pcall("STRLEN",key)
     if type(n)=="table" and n.err then
         return nil,0,0,string.sub(n.err,1,9)=="WRONGTYPE" and "state" or "backend"
@@ -275,7 +277,7 @@ local function read(key, budget, logBudget, requested, cost)
     if type(raw)=="table" and raw.err then return nil,0,0,"backend" end
     if raw == false then return nil,0,0,nil end
     if type(raw)~="string" or #raw~=n then return nil,0,0,"state" end
-    local s,e=decode(raw,logBudget,requested,cost)
+    local s,e=decode(raw,logBudget,requested,cost,prepareDebit)
     if not s then return nil,0,0,e end
     local count=s.logCount or 0
     local ttl=redis.pcall("PEXPIRETIME",key)
@@ -288,7 +290,7 @@ end
 
 -- Return unchanged snapshot, retry delay and a planned post-acceptance
 -- snapshot/payload. Planning does not mutate Redis or the unchanged snapshot.
-local function plan(p,s,k)
+local function plan(p,s,k,prepareDebit)
     local c,w=p.c,p.p
     local rem,reset,retry,after,afterReset,payload
     if p.a=="fixed" then
@@ -298,7 +300,9 @@ local function plan(p,s,k)
         reset=used==0 and 0 or start+w-now
         if op=="inspect" then return {rem=rem,reset=reset} end
         if k<=rem then
-            after,afterReset,payload=rem-k,start+w-now,{start,used+k}
+            if prepareDebit then
+                after,afterReset,payload=rem-k,start+w-now,{start,used+k}
+            end
             retry=0
         else retry=reset end
     elseif p.a=="log" then
@@ -308,10 +312,15 @@ local function plan(p,s,k)
         if k<=rem then
             -- Materialize the accepted payload only after every member
             -- accepts and the aggregate output entry budget is checked.
-            after,afterReset,retry=rem-k,w,0
-            local merged=s and s.last==now
-            local count=(s and s.liveCount or 0)+(merged and 0 or 1)
-            payload={state=s,cost=k,count=count,merged=merged}
+            retry=0
+            if prepareDebit then
+                after,afterReset=rem-k,w
+                local merged=s and s.last==now
+                local count=(s and s.liveCount or 0)+(merged and 0 or 1)
+                -- A retry index has no purpose in an accepted write plan.
+                if s then s.entries=nil end
+                payload={state=s,cost=k,count=count,merged=merged}
+            end
         elseif k==c then
             -- The full capacity is available only after the final live pair.
             retry=reset
@@ -352,7 +361,9 @@ local function plan(p,s,k)
         if op=="inspect" then return {rem=rem,reset=reset} end
         if k<=rem then
             -- floor((free-k*w)/w) = floor(free/w)-k.
-            after,afterReset,payload=rem-k,b+w,{prev,cur+k}
+            if prepareDebit then
+                after,afterReset,payload=rem-k,b+w,{prev,cur+k}
+            end
             retry=0
         else
             local deficit=k*w-free
@@ -376,8 +387,10 @@ local function plan(p,s,k)
         if op=="inspect" then return {rem=rem,reset=reset} end
         local cost=k*p.q
         if k<=rem then
-            local newDebt=debt+cost
-            after,afterReset,payload=rem-k,ceilDiv(newDebt,w),{newDebt}
+            if prepareDebit then
+                local newDebt=debt+cost
+                after,afterReset,payload=rem-k,ceilDiv(newDebt,w),{newDebt}
+            end
             retry=0
         else retry=ceilDiv(cost-free,w) end
     end
@@ -412,7 +425,8 @@ end
 local plans,totalRead,totalLogRead,maxRetry = {},0,0,0
 for i,key in ipairs(KEYS) do
     local p,k=requests[i].p,requests[i].k
-    local s,n,count,e=read(key,maxBatch-totalRead,maxBatchLog-totalLogRead,p,k)
+    local prepareDebit=maxRetry==0 and op=="consume"
+    local s,n,count,e=read(key,maxBatch-totalRead,maxBatchLog-totalLogRead,p,k,prepareDebit)
     if e then return err(e) end
     totalRead=totalRead+n
     totalLogRead=totalLogRead+count
@@ -433,8 +447,17 @@ for i,key in ipairs(KEYS) do
         if result~=0 and result~=1 then return err("indeterminate") end
         return {"ok"}
     end
-    local next=plan(p,s,k)
+    local next=plan(p,s,k,prepareDebit)
     if op=="inspect" then return {"ok",dec(next.rem),dec(next.reset)} end
+    -- A denial makes every debit plan disposable, not the remaining input
+    -- validations. Keep earlier snapshots but release their payload refs.
+    if maxRetry==0 and next.retry>0 then
+        for _,previous in ipairs(plans) do
+            previous.payload=nil
+            previous.after=nil
+            previous.afterReset=nil
+        end
+    end
     plans[i]=next
     maxRetry=math.max(maxRetry,next.retry)
 end
