@@ -137,7 +137,10 @@ local function decode(raw, logBudget, requested, cost, prepareDebit)
         -- deadline. Retain a numeric prefix index only for intermediate
         -- weighted charges against a compatible, active journal.
         local retain=op=="consume" and now<expiry and samePolicy(p,requested)
-        local entries=retain and cost>1 and cost<c and {} or nil
+        -- Near-full charges can use the small complementary tail instead
+        -- of an almost complete numeric prefix index.
+        local reverseRetry=retain and cost>=256 and cost<c and c-cost<=32
+        local entries=retain and cost>1 and cost<c and not reverseRetry and {} or nil
         local indexing=entries
         local indexLimit=cost
         local sum,prev=0,-1
@@ -201,8 +204,9 @@ local function decode(raw, logBudget, requested, cost, prepareDebit)
             s.entries=entries
             s.liveCount=count-expiredCount
             s.firstLive=firstLive
+            s.reverseRetry=reverseRetry
+            if prepareDebit or reverseRetry then s.raw=raw end
             if prepareDebit then
-                s.raw=raw
                 s.firstOffset=firstOffset
                 s.lastCost=lastCost
                 s.lastCostBytes=lastCostBytes
@@ -307,6 +311,27 @@ local function read(key, budget, logBudget, requested, cost, prepareDebit)
     return s,n,count,nil
 end
 
+-- Only called on a denied near-full charge after complete validation.
+-- At the earliest eligible instant the remaining live suffix weighs at
+-- most capacity-cost. Walking back from the newest entry, the first pair
+-- whose inclusion exceeds that threshold is exactly the required expiry.
+local function suffixRetry(raw,threshold,w)
+    -- Positive weights bound the search to threshold+1 pairs, each at most
+    -- 34 bytes including both delimiters (16 decimal digits per field).
+    local reversed=string.reverse(string.sub(raw,-34*(threshold+1)))
+    local cursor,sum=1,0
+    for _=1,threshold+1 do
+        local _,stop,weight,timestamp=string.find(reversed,"^(%d+)|(%d+)|",cursor)
+        if not stop then error("Inconsistent validated log suffix") end
+        sum=sum+tonumber(string.reverse(weight))
+        if sum>threshold then
+            return tonumber(string.reverse(timestamp))+w-now
+        end
+        cursor=stop+1
+    end
+    error("Inconsistent validated log weight")
+end
+
 -- Return unchanged snapshot, retry delay and a planned post-acceptance
 -- snapshot/payload. Planning does not mutate Redis or the unchanged snapshot.
 local function plan(p,s,k,prepareDebit)
@@ -348,6 +373,8 @@ local function plan(p,s,k,prepareDebit)
             if needed==1 then
                 -- A positive entry always covers a one-unit deficit.
                 retry=s.firstLive+w-now
+            elseif s.reverseRetry then
+                retry=suffixRetry(s.raw,c-k,w)
             else
                 -- The active cumulative weights are strictly increasing.
                 -- Locate the first prefix covering the deficit exactly.

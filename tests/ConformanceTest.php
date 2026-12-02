@@ -1364,7 +1364,7 @@ local s,e=decode(redis.call("GET",KEYS[1]),maxBatchLog,p,cost,true)
 if not s then return {"error",e} end
 local entries=s.entries
 return {"ok",dec(s.logCount),dec(s.liveCount),dec(entries and #entries/2 or 0),
-    dec(entries and entries[#entries] or 0)}
+    dec(entries and entries[#entries] or 0),s.reverseRetry and "1" or "0"}
 LUA;
     $executor = new ControlledRedisClock($transport, $clock);
     $weights = array_map(static fn (int $i): int => 1 + $i % 7, range(0, 511));
@@ -1390,10 +1390,12 @@ LUA;
             $clock->ms = $expired === 0 ? $last : $first + $expired - 1 + $window;
             $live = array_slice($weights, $expired);
             $remaining = $capacity - array_sum($live);
-            foreach (array_unique([1, 2, 8, 64, intdiv($capacity, 2), $capacity - 1, $capacity,
+            foreach (array_unique([1, 2, 8, 64, intdiv($capacity, 2), $capacity - 33, $capacity - 32,
+                $capacity - 8, $capacity - 1, $capacity,
                 min($capacity, $remaining + 1), min($capacity, $remaining + 2)]) as $cost) {
                 $sum = $count = 0;
-                if ($cost > 1 && $cost < $capacity) {
+                $reverse = $cost >= 256 && $cost < $capacity && $capacity - $cost <= 32;
+                if ($cost > 1 && $cost < $capacity && !$reverse) {
                     foreach ($live as $weight) {
                         ++$count;
                         $sum += $weight;
@@ -1405,7 +1407,7 @@ LUA;
                 $args = ['consume', '1024', '65536', '1048576', '86400000', '4096',
                     'log', $policy->fingerprint, (string) $capacity, (string) $window, '0', (string) $cost];
                 expect($executor->execute($probe, [$redisKey], $args, false))->toBe([
-                    'ok', '512', (string) count($live), (string) $count, (string) $sum,
+                    'ok', '512', (string) count($live), (string) $count, (string) $sum, $reverse ? '1' : '0',
                 ]);
                 if ($cost > $remaining) {
                     $deficit = $cost - $remaining;
@@ -1423,15 +1425,20 @@ LUA;
                 }
             }
         }
-        // A two-unit index stops near the start of the journal. Damage at
-        // the very last entry must nevertheless fail closed, not be skipped.
+        // Neither the bounded prefix nor a short reverse search can
+        // bypass validation of any physical entry.
         $clock->ms = $last;
-        $fields[array_key_last($fields)] = '0';
-        $write($fields);
-        $before = logBudgetState($transport, $space, [$charge]);
-        expect(fn () => $backend->consume($charge->key, $policy, 2))
-            ->toThrow(\Componenta\RateLimiter\Exception\InvalidStoredStateException::class);
-        expect(logBudgetState($transport, $space, [$charge]))->toBe($before);
+        foreach ([9, array_key_last($fields)] as $corruptAt) {
+            $damaged = $fields;
+            $damaged[$corruptAt] = '0';
+            $write($damaged);
+            $before = logBudgetState($transport, $space, [$charge]);
+            foreach ([2, $capacity - 1] as $cost) {
+                expect(fn () => $backend->consume($charge->key, $policy, $cost))
+                    ->toThrow(\Componenta\RateLimiter\Exception\InvalidStoredStateException::class);
+                expect(logBudgetState($transport, $space, [$charge]))->toBe($before);
+            }
+        }
     } finally {
         cleanLogBudget($transport, $space, [$charge]);
     }
@@ -1519,5 +1526,84 @@ LUA, $source);
         expect(logBudgetState($transport, $space, $charges))->toBe($damaged);
     } finally {
         cleanLogBudget($transport, $space, $charges);
+    }
+});
+
+
+test('near-full exact log retries cover maximum decimal fields and threshold boundaries', function (): void {
+    $endpoint = getenv('REDIS_ENDPOINT');
+    if ($endpoint === false || $endpoint === '') {
+        test()->markTestSkipped('Requires real Redis.');
+    }
+    $clock = new TestClock();
+    $transport = new RedisSocketExecutor($endpoint);
+    $executor = new ControlledRedisClock($transport, $clock);
+    $space = new RedisKeyspace('suffix-boundary:' . bin2hex(random_bytes(12)));
+    $backend = new RedisBackend($executor, $space);
+    $maximum = 4503599627370495;
+    $last = $maximum - 4096;
+    $window = 1024;
+    $policy = new SlidingWindowLogPolicy($maximum, $window);
+    $key = BucketKey::from('suffix', 'ceiling');
+    $redisKey = $space->key($key);
+    $capture = static fn (): array => $transport->execute(
+        'local raw=redis.call("GET",KEYS[1]); return {redis.sha1hex(raw),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}',
+        [$redisKey], [], false,
+    );
+    try {
+        foreach ([1, 2, 33, 34, 256] as $count) {
+            // The first weight and all timestamps can be 16-digit numbers.
+            // Many unit weights make the reverse threshold+1 bound exact.
+            $first = $last - $count + 1;
+            $journal = [];
+            $fields = ['1', 'log', $policy->fingerprint, (string) $maximum, (string) $window, '0',
+                (string) $last, (string) ($last + $window)];
+            for ($i = 0; $i < $count; ++$i) {
+                $weight = $i === 0 ? $maximum - $count + 1 : 1;
+                $journal[$first + $i] = $weight;
+                array_push($fields, (string) ($first + $i), (string) $weight);
+            }
+            $raw = implode('|', $fields);
+            $ttl = (string) ($last + $window);
+            expect($transport->execute('redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',
+                [$redisKey], [$raw, $ttl], true))->toBe(['ok']);
+            $before = [sha1($raw), $ttl];
+            foreach (array_unique([0, min(1, $count - 1), $count - 1]) as $expired) {
+                $clock->ms = $expired === 0 ? $last : $first + $expired - 1 + $window;
+                $live = array_filter($journal, static fn (int $at): bool => $at + $window > $clock->ms, ARRAY_FILTER_USE_KEY);
+                $remaining = $maximum - array_sum($live);
+                foreach ([0, 1, 8, 31, 32, 33] as $threshold) {
+                    $cost = $maximum - $threshold;
+                    if ($cost <= $remaining) {
+                        continue;
+                    }
+                    $deficit = $cost - $remaining;
+                    $retry = 0;
+                    foreach ($live as $at => $weight) {
+                        $deficit -= $weight;
+                        if ($deficit <= 0) {
+                            $retry = $at + $window - $clock->ms;
+                            break;
+                        }
+                    }
+                    $result = $backend->consume($key, $policy, $cost);
+                    expect([$result->accepted, $result->snapshot->remaining, $result->snapshot->resetAfterMilliseconds, $result->retryAfterMilliseconds])
+                        ->toBe([false, $remaining, $last + $window - $clock->ms, $retry]);
+                    expect($capture())->toBe($before);
+                }
+            }
+        }
+        // Once the very large first debit expires, a near-full debit
+        // can accept and reuse the validated live bytes without an index.
+        $clock->ms = $last - 255 + $window;
+        $cost = $maximum - 32;
+        // The last 255 entries still consume 255, so this must deny.
+        expect($backend->consume($key, $policy, $cost)->accepted)->toBeFalse();
+        $clock->ms = $last + $window - 32;
+        $accepted = $backend->consume($key, $policy, $cost);
+        expect([$accepted->accepted, $accepted->snapshot->remaining])->toBe([true, 0]);
+        expect($backend->inspect($key, $policy)->remaining)->toBe(0);
+    } finally {
+        $transport->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
     }
 });

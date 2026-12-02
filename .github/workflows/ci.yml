@@ -141,10 +141,10 @@ jobs:
         run: |
           git show 8409e12e3bd9b29accdde1beb2e405fefb1d6794:resources/lua/transition.lua > "$RUNNER_TEMP/rolling-log-before-prefix.lua"
           BASELINE_LUA="$RUNNER_TEMP/rolling-log-before-prefix.lua" COMPARE_LOG_SAMPLES=100 composer bench:compare-log
-      - name: Measure bounded weighted-prefix indexing
+      - name: Measure bounded near-full suffix retry
         run: |
-          git show 8c5c1cb580103d4b245da2091ab11bb80b07bdda:resources/lua/transition.lua > "$RUNNER_TEMP/rolling-log-before-cap.lua"
-          BASELINE_LUA="$RUNNER_TEMP/rolling-log-before-cap.lua" COMPARE_LOG_SAMPLES=100 COMPARE_LOG_WEIGHTED=1 composer bench:compare-log
+          git show bff635114ad9f8edfd8874462c0d941ea4310831:resources/lua/transition.lua > "$RUNNER_TEMP/rolling-log-before-suffix.lua"
+          BASELINE_LUA="$RUNNER_TEMP/rolling-log-before-suffix.lua" COMPARE_LOG_SAMPLES=100 COMPARE_LOG_SUFFIX=1 composer bench:compare-log
       - name: Compare canonical policy-header reuse on the same Redis server
         run: |
           git show f4ad174e26eb6980f92e7c42f7e54b1fc4e4a3aa:resources/lua/transition.lua > "$RUNNER_TEMP/rolling-before-header.lua"

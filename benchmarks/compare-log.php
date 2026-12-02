@@ -79,9 +79,11 @@ function comparisonPercentiles(array $values): array
 printf("Paired exact-log comparison: %d samples per script and case; baseline %s; current %s\n",
     $samples, sha1($baseline), sha1($current));
 
-$modes = getenv('COMPARE_LOG_WEIGHTED') === '1'
-    ? ['deny-one', 'deny-two', 'deny-eight', 'deny-half', 'deny-near-full', 'deny-full', 'append-eight', 'merge-eight', 'partial-expiry-eight']
-    : ['inspect', 'deny-one', 'deny-half', 'deny-full', 'append', 'merge', 'partial-expiry'];
+$modes = match (true) {
+    getenv('COMPARE_LOG_SUFFIX') === '1' => ['deny-eight', 'deny-half', 'deny-full-minus-33', 'deny-full-minus-32', 'deny-full-minus-8', 'deny-near-full', 'deny-full'],
+    getenv('COMPARE_LOG_WEIGHTED') === '1' => ['deny-one', 'deny-two', 'deny-eight', 'deny-half', 'deny-near-full', 'deny-full', 'append-eight', 'merge-eight', 'partial-expiry-eight'],
+    default => ['inspect', 'deny-one', 'deny-half', 'deny-full', 'append', 'merge', 'partial-expiry'],
+};
 
 try {
     foreach ([1024, 8192] as $limit) {
@@ -109,6 +111,9 @@ try {
                 'deny-eight', 'append-eight', 'merge-eight', 'partial-expiry-eight' => 8,
                 'deny-half' => intdiv($limit, 2),
                 'deny-near-full' => $limit - 1,
+                'deny-full-minus-33' => $limit - 33,
+                'deny-full-minus-32' => $limit - 32,
+                'deny-full-minus-8' => $limit - 8,
                 'deny-full' => $limit,
                 default => 1,
             };
