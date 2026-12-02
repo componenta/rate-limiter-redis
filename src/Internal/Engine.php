@@ -19,11 +19,7 @@ final class Engine
         private readonly RedisKeyspace $keyspace,
         private readonly RedisBackendOptions $options,
     ) {
-        $script = file_get_contents(__DIR__ . '/../../resources/lua/transition.lua');
-        if ($script === false || $script === '') {
-            throw new BackendFailureException('Rate limiter script unavailable.');
-        }
-        $this->script = $script;
+        $this->script = ScriptSource::load(__DIR__ . '/../../resources/lua/transition.lua');
     }
 
     /** @param non-empty-list<RateLimitCharge> $charges */

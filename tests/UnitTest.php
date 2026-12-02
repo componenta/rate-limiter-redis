@@ -917,3 +917,38 @@ test('denied counter snapshots compare both current and previous windows without
     [80, 5, 0, 100, true],    // An empty bucket has no observable phase.
     [80, 3, 80, 50, true],    // Different window durations.
 ]);
+
+test('script source preserves exact bytes and maps missing or empty resources to backend failures', function (): void {
+    $path = tempnam(sys_get_temp_dir(), 'rl-lua-');
+    if ($path === false) {
+        throw new RuntimeException('Cannot create script fixture.');
+    }
+    try {
+        expect(fn () => \Componenta\RateLimiter\Redis\Internal\ScriptSource::load($path))
+            ->toThrow(BackendFailureException::class);
+        $source = "#!lua\nreturn {'ok'}\n";
+        file_put_contents($path, $source);
+        expect(\Componenta\RateLimiter\Redis\Internal\ScriptSource::load($path))->toBe($source);
+        unlink($path);
+        expect(fn () => \Componenta\RateLimiter\Redis\Internal\ScriptSource::load($path))
+            ->toThrow(BackendFailureException::class);
+
+        // PHP still calls a custom handler for suppressed warnings. Preserve
+        // the domain exception even when that handler throws unconditionally.
+        set_error_handler(static function (int $severity, string $message, string $file, int $line): never {
+            throw new ErrorException($message, 0, $severity, $file, $line);
+        });
+        try {
+            \Componenta\RateLimiter\Redis\Internal\ScriptSource::load($path);
+            throw new LogicException('Missing resource was accepted.');
+        } catch (BackendFailureException $e) {
+            expect($e->getPrevious())->toBeInstanceOf(ErrorException::class);
+        } finally {
+            restore_error_handler();
+        }
+    } finally {
+        if (is_file($path)) {
+            unlink($path);
+        }
+    }
+});
