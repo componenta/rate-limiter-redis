@@ -375,6 +375,34 @@ test('unexpected trailing RESP data does not become a later successful mutation'
     });
 });
 
+test('trailing bytes in PHP stream read-ahead cannot authorize a second script invocation', function (bool $noscript, bool $mutating): void {
+    fakeRedis(static function ($connection, $listener) use ($noscript): void {
+        readCommand($connection);
+        // End the first RESP frame at exactly the production fread size.
+        // On the loopback socket PHP may buffer the following bytes
+        // internally even though the application parser buffer is empty.
+        $prefix = $noscript ? '-NOSCRIPT ' : "*1\r\n+";
+        $frame = $prefix . str_repeat('x', 4094 - strlen($prefix)) . "\r\n";
+        $wire = $frame . "*1\r\n\$2\r\nok\r\n";
+        if (strlen($frame) !== 4096 || fwrite($connection, $wire) !== strlen($wire)) {
+            throw new RuntimeException('Cannot deliver the read-ahead test fixture.');
+        }
+
+        // A valid parser must close without using the unsolicited frame
+        // as a reply to EVAL or any other subsequent command.
+        $read = [$connection, $listener];
+        $write = $except = null;
+        if (stream_select($read, $write, $except, 2) !== 1 || $read[0] !== $connection
+            || fread($connection, 1) !== '' || !feof($connection)) {
+            throw new RuntimeException('Trailing buffered data permitted a replay or an open connection.');
+        }
+    }, static function (RedisSocketExecutor $executor) use ($mutating): void {
+        expect(fn () => $executor->execute('return {}', ['key'], [], $mutating))
+            ->toThrow($mutating ? IndeterminateOperationException::class : BackendFailureException::class);
+    });
+})->with([[true, true], [true, false], [false, true], [false, false]]);
+
+
 test('oversized RESP line is rejected without trusting the mutation reply', function (): void {
     fakeRedis(static function ($connection): void {
         readCommand($connection);

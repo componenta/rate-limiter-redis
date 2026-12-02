@@ -82,7 +82,11 @@ final class RespConnection
             $offset += $sent;
         }
         $reply = $this->read(0);
-        if ($this->buffer !== '') {
+        // fread() may consume a larger packet into PHP's stream buffer
+        // than it returns to our parser. Do not trust a complete reply
+        // (especially a replay-authorizing error) while either buffer
+        // already contains additional bytes.
+        if ($this->buffer !== '' || stream_get_meta_data($this->stream)['unread_bytes'] > 0) {
             throw new \RuntimeException('Unexpected trailing Redis reply data.');
         }
         return $reply;
