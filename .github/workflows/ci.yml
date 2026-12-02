@@ -126,6 +126,8 @@ jobs:
       - run: composer install --no-interaction --prefer-dist
       - run: composer test:coverage
       - run: composer bench
+      - name: Measure Cluster slot resolution (PHP only)
+        run: php benchmarks/cluster-slot.php
       - run: composer bench:large-log
       - run: composer bench:interference
       - name: Measure exact-log interference across smaller resource profiles

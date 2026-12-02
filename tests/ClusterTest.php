@@ -73,6 +73,96 @@ test('real three-primary cluster routes across slots and shares same-slot atomic
 });
 
 
+test('distinct hash materials with the same slot can commit and deny a real atomic Cluster batch', function (): void {
+    $configured = getenv('REDIS_CLUSTER_NODES');
+    if ($configured === false || $configured === '') {
+        test()->markTestSkipped('Requires a real Redis Cluster.');
+    }
+    $nodes = explode(',', $configured);
+    $space = new RedisKeyspace('collision:' . bin2hex(random_bytes(12)));
+    $seen = [];
+    $pair = [];
+    $slot = null;
+    // A collision is guaranteed by the finite 16384-slot domain. There
+    // are no hash tags in these keys. Skip the migration-test slot so
+    // this fixture does not depend on the resharding test's order.
+    $migration = ClusterSlot::of('{migration-test}');
+    for ($i = 0; $i <= 16384; ++$i) {
+        $key = BucketKey::from('collision', (string) $i);
+        $candidate = ClusterSlot::of($space->key($key));
+        if ($candidate === $migration) {
+            // Reserve the one omitted slot in the collision search below.
+            continue;
+        }
+        if (isset($seen[$candidate])) {
+            $pair = [$seen[$candidate], $key];
+            $slot = $candidate;
+            break;
+        }
+        $seen[$candidate] = $key;
+    }
+    // Skipping a slot removes the strict pigeonhole guarantee for this
+    // particular sample; continue a bounded search if necessary.
+    if ($pair === []) {
+        for ($i = 16385; $i < 32768; ++$i) {
+            $key = BucketKey::from('collision', (string) $i);
+            $candidate = ClusterSlot::of($space->key($key));
+            if ($candidate === $migration) {
+                continue;
+            }
+            if (isset($seen[$candidate])) {
+                $pair = [$seen[$candidate], $key];
+                $slot = $candidate;
+                break;
+            }
+            $seen[$candidate] = $key;
+        }
+    }
+    if ($slot === null || count($pair) !== 2) {
+        throw new RuntimeException('Cannot construct a distinct-material slot collision.');
+    }
+    [$a, $b] = $pair;
+    $keys = [$space->key($a), $space->key($b)];
+    expect($keys[0])->not->toBe($keys[1]);
+    expect(ClusterSlot::common($keys))->toBe($slot);
+    // Verify the collision with the actual server, not just the PHP CRC.
+    $owner = $slot <= 5460 ? 0 : ($slot <= 10922 ? 1 : 2);
+    $primary = new \Componenta\RateLimiter\Redis\Internal\RespConnection('tcp://' . $nodes[$owner], 1.0, 2.0);
+    try {
+        foreach ($keys as $key) {
+            expect($primary->request(['CLUSTER', 'KEYSLOT', $key]))->toBe($slot);
+        }
+    } finally {
+        $primary->close();
+    }
+
+    // Start from another primary: the actual redirect must still validate
+    // every member, despite the different hash materials.
+    $executor = new RedisSocketExecutor($nodes[($owner + 1) % 3], cluster: true, clusterNodes: $nodes);
+    $backend = new RedisAtomicBackend($executor, $space);
+    $observer = new RedisBackend(new RedisSocketExecutor($nodes[$owner]), $space);
+    $policy = new FixedWindowPolicy(3, 60_000);
+    $batch = new RateLimitBatch(new RateLimitCharge($a, $policy, 2), new RateLimitCharge($b, $policy, 1));
+    try {
+        $accepted = $backend->consumeMany($batch);
+        expect($accepted->accepted)->toBeTrue();
+        expect(array_map(static fn ($s): int => $s->remaining, $accepted->snapshots))->toBe([1, 2]);
+        expect($observer->inspect($a, $policy)->remaining)->toBe(1);
+        expect($observer->inspect($b, $policy)->remaining)->toBe(2);
+
+        $denied = $backend->consumeMany($batch);
+        expect($denied->accepted)->toBeFalse();
+        expect(array_map(static fn ($s): int => $s->remaining, $denied->snapshots))->toBe([1, 2]);
+        expect($observer->inspect($a, $policy)->remaining)->toBe(1);
+        expect($observer->inspect($b, $policy)->remaining)->toBe(2);
+    } finally {
+        $backend->reset($a, $policy);
+        $backend->reset($b, $policy);
+        $executor->close();
+    }
+});
+
+
 test('resharding uses ASK without caching a temporary owner and rejects split batches', function (): void {
     $configured = getenv('REDIS_CLUSTER_NODES');
     if ($configured === false || $configured === '' || getenv('REDIS_TEST_ADMIN') !== '1') {
