@@ -6,7 +6,7 @@
     "require": {
         "php": "^8.4",
         "php-64bit": "*",
-        "componenta/rate-limiter": "dev-feat/extended-policies-and-composite"
+        "componenta/rate-limiter": "^1.0"
     },
     "require-dev": {
         "pestphp/pest": "^4.0",

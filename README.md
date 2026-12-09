@@ -2,7 +2,7 @@
 
 Distributed weighted rate limiting for PHP 8.4+ (64-bit). Implements the existing Componenta rate-limiter backend contracts; no dependency on a framework or Redis PHP extension. All five policies are evaluated atomically on Redis using its own millisecond time.
 
-**Development status:** targets the extended-policy core branch; the dependency must be switched to its compatible release once published. Not yet production-certified. Redis 7.0+ for single-key operations; Redis 8.4+ for multi-key batches.
+Requires Componenta Rate Limiter 1.x and Redis 7.0+ for single-key operations. Multi-key batches require Redis 8.4+.
 
 ## Usage
 
@@ -57,10 +57,9 @@ Use a dedicated Redis instance or isolated keyspace, a finite positive `maxmemor
 
 ## Development
 
-Until the extended core branch is released, configure its VCS repository in the root Composer project:
+Install the adapter with `composer require componenta/rate-limiter-redis`. In a checkout, run:
 
 ```sh
-composer config repositories.rate-limiter vcs https://github.com/componenta/rate-limiter.git
 composer install
 composer test
 REDIS_ENDPOINT=127.0.0.1:6379 REDIS_ATOMIC=1 composer test

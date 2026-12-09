@@ -27,7 +27,6 @@ jobs:
         with:
           php-version: ${{ matrix.php }}
           tools: composer:v2
-      - run: composer config repositories.rate-limiter vcs https://github.com/componenta/rate-limiter.git
       - run: composer install --no-interaction --prefer-dist
       - run: composer test
       - run: composer analyse
@@ -66,7 +65,6 @@ jobs:
             sleep 1
           done
           docker exec rl-redis-7000 redis-cli -p 7000 cluster info | grep -q 'cluster_state:ok'
-      - run: composer config repositories.rate-limiter vcs https://github.com/componenta/rate-limiter.git
       - run: composer install --no-interaction --prefer-dist
       - run: composer test -- --filter=ClusterTest
       - if: always()
@@ -93,7 +91,6 @@ jobs:
             sleep 1
           done
           docker exec rl-replica redis-cli -p 7101 info replication | grep -q 'master_link_status:up'
-      - run: composer config repositories.rate-limiter vcs https://github.com/componenta/rate-limiter.git
       - run: composer install --no-interaction --prefer-dist
       - run: composer test -- --filter=ReplicationTest
       - if: always()
@@ -122,7 +119,6 @@ jobs:
           php-version: '8.4'
           tools: composer:v2
           coverage: pcov
-      - run: composer config repositories.rate-limiter vcs https://github.com/componenta/rate-limiter.git
       - run: composer install --no-interaction --prefer-dist
       - run: composer test:coverage
       - run: composer bench
@@ -185,7 +181,6 @@ jobs:
           coverage: pcov
       - name: Generate ephemeral certificates and start mutual TLS Redis
         run: bash .github/scripts/start-tls-redis.sh
-      - run: composer config repositories.rate-limiter vcs https://github.com/componenta/rate-limiter.git
       - run: composer install --no-interaction --prefer-dist
       - run: composer test:coverage -- --min=95
       - if: always()
@@ -217,7 +212,6 @@ jobs:
           coverage: pcov
       - name: Generate ephemeral certificates and start mutual TLS Redis
         run: bash .github/scripts/start-tls-redis.sh
-      - run: composer config repositories.rate-limiter vcs https://github.com/componenta/rate-limiter.git
       - run: composer install --no-interaction --prefer-dist
       - run: composer test:mutation -- --parallel --processes=4 --min=90
       - if: always()
@@ -249,7 +243,6 @@ jobs:
             sleep 1
           done
           docker exec rl-persistence redis-cli -p 7300 ping | grep -q PONG
-      - run: composer config repositories.rate-limiter vcs https://github.com/componenta/rate-limiter.git
       - run: composer install --no-interaction --prefer-dist
       - run: composer test -- --filter=PersistenceTest
         env:
@@ -308,7 +301,6 @@ jobs:
             sleep 1
           done
           docker exec rl-failover-7400 redis-cli -p 7400 cluster info | grep -q 'cluster_state:ok'
-      - run: composer config repositories.rate-limiter vcs https://github.com/componenta/rate-limiter.git
       - run: composer install --no-interaction --prefer-dist
       - run: composer test -- --filter=ClusterFailoverTest
       - if: always()
