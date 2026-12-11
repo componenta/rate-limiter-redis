@@ -8,6 +8,7 @@ jobs:
       matrix:
         php: ['8.4', '8.5']
         redis: ['7.0', '7.4', '8.4']
+        core: ${{ fromJSON(github.ref == 'refs/heads/refactor/unify-throttle-rate-limiter' && '["stable","unified"]' || '["stable"]') }}
     services:
       redis:
         image: redis:${{ matrix.redis }}
@@ -23,11 +24,43 @@ jobs:
       REDIS_ATOMIC: ${{ matrix.redis == '8.4' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
+      - name: Checkout the exact unified core
+        if: matrix.core == 'unified'
+        uses: actions/checkout@v4
+        with:
+          repository: componenta/rate-limiter
+          ref: 1b0b0d43d8ce6b425286fc86b0d0beac0da2505d
+          path: .integration-core
+          persist-credentials: false
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
           tools: composer:v2
       - run: composer install --no-interaction --prefer-dist
+        if: matrix.core == 'stable'
+      - name: Install the unpublished core in the disposable checkout
+        if: matrix.core == 'unified'
+        run: |
+          set -euo pipefail
+          test "$(git -C .integration-core rev-parse HEAD)" = "1b0b0d43d8ce6b425286fc86b0d0beac0da2505d"
+          composer validate --strict
+          composer config --json repositories.unified-core '{"type":"path","url":".integration-core","options":{"symlink":false,"versions":{"componenta/rate-limiter":"1.0.0"}}}'
+          composer update --no-interaction --prefer-dist --no-progress
+          php -r '
+              $lock = json_decode(file_get_contents("composer.lock"), true, flags: JSON_THROW_ON_ERROR);
+              $packages = array_column($lock["packages"], null, "name");
+              $core = $packages["componenta/rate-limiter"] ?? null;
+              if ($core === null || $core["version"] !== "1.0.0" || ($core["dist"]["type"] ?? null) !== "path" || ($core["dist"]["url"] ?? null) !== ".integration-core") {
+                  throw new RuntimeException("Expected the pinned local core fixture.");
+              }
+              if (($lock["minimum-stability"] ?? null) !== "stable" || !empty($lock["stability-flags"]) || !empty($lock["aliases"])) {
+                  throw new RuntimeException("Unexpected change to stable dependency resolution.");
+              }
+          '
+          diff -qr .integration-core/src vendor/componenta/rate-limiter/src
+          cmp .integration-core/tests/BackendConformance.php vendor/componenta/rate-limiter/tests/BackendConformance.php
+          cmp .integration-core/tests/TestClock.php vendor/componenta/rate-limiter/tests/TestClock.php
+          composer check-platform-reqs
       - run: composer test
       - run: composer analyse
 

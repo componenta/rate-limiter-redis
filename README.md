@@ -4,6 +4,8 @@ Distributed weighted rate limiting for PHP 8.4+ (64-bit). Implements the existin
 
 Requires Componenta Rate Limiter 1.x and Redis 7.0+ for single-key operations. Multi-key batches require Redis 8.4+.
 
+The unification branch also verifies the exact unpublished core source on the real Redis/PHP matrix; see [core integration verification](docs/core-unification.md). This is a CI-only fixture, not a released dependency or installation override.
+
 ## Usage
 
 ```php
