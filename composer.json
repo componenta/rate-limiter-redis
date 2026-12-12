@@ -11,7 +11,8 @@
     },
     "require-dev": {
         "pestphp/pest": "^4.0",
-        "phpstan/phpstan": "^2.1"
+        "phpstan/phpstan": "^2.1",
+        "predis/predis": "^3.8"
     },
     "autoload": {
         "psr-4": {
@@ -25,6 +26,8 @@
     },
     "scripts": {
         "test": "pest",
+        "test:redis-predis": "@php vendor/bin/pest integration/PredisIntegrationTest.php --exclude-group=redis-predis-atomic --fail-on-empty-test-suite",
+        "test:redis-predis-atomic": "@php vendor/bin/pest integration/PredisIntegrationTest.php --group=redis-predis-atomic --fail-on-empty-test-suite",
         "analyse": "phpstan analyse --no-progress",
         "test:coverage": "pest --coverage",
         "bench": "@php benchmarks/run.php",

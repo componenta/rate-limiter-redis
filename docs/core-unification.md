@@ -47,3 +47,93 @@ Percentiles are medians of trial percentiles. The single-key paired mean ratio i
 CI and the existing paired migration benchmark now pin `componenta/redis` at `5b6419b56e24c0f20a1b9b9a358cb052ba431882` on its unification branch. The shared immutable keyspace computes its prefix once; Rate Limiter key bytes, Lua, routing, failure classification and Composer constraints are unchanged.
 
 Local candidate acceptance at consumer `7b5e96b`: PHP 8.5.13 and disposable Redis 7.4.2, 372 passed / 28,455 assertions, PHPStan and platform requirements passed. All installed Redis source files matched the candidate by SHA-256, including RedisKeyspace `3583f87d162d9fcda627659bd6f2802a9e0b486bd117c31abc89cba5568f7c07`. The 51 explicit environment skips need Redis 8.4 or cluster, replication, persistence and TLS fixtures; they are not counted as passed. Existing full CI still owns those gates. The isolated method benchmark does not establish a limiter throughput improvement. No main merge or release.
+
+## Predis and socket consumer interoperability — 2026-12-12
+
+The existing public script contract permits a standalone Predis binding, but
+the consumer's real-server integration previously exercised only the native
+socket binding. The new explicit profile composes the real RedisBackend or
+RedisAtomicBackend with RedisScriptExecutor/PredisExecutor and RedisSocketExecutor
+on independent connections to one disposable primary and random keyspace.
+It uses the same reviewed shared Redis source and unchanged Rate Limiter PHP
+and Lua. No new transport implementation, public signature or persisted format
+is introduced.
+
+Two ordinary scenarios reverse which transport consumes first. They verify
+weighted consumption, the other client's public inspection, quota denial
+without another debit, and reset observed through the other client. Two
+Redis 8.4 scenarios exercise weighted atomic batches in both directions:
+acceptance is visible across connections, a denial preserves both buckets,
+and resetting the limiting bucket permits a later complete batch. Expected
+remaining quotas are worked literals observed through public snapshots and
+inspection; no private fields, stored records or client internals are read.
+
+The fixture restricts its endpoint to an explicit loopback primary, creates a
+fresh namespace per scenario and registers buckets before their first operation.
+Cleanup calls public reset for every registered bucket and closes both owned
+connections, preserving the original test failure if cleanup also fails.
+The one-minute fixed-window records provide a bounded TTL fallback on the
+disposable server; there is no global flush or cleanup of another namespace.
+
+The separate integration file is outside the default `tests/` suite. Predis
+`^3.8` is a development-only dependency. The existing twelve PHP/Redis/core
+matrix jobs execute the ordinary profile; only the four Redis 8.4 jobs execute
+the atomic profile. Group selection is explicit and an empty selection fails.
+No additional environment skips or altered coverage/mutation thresholds are
+introduced by these profiles.
+
+Run against an already prepared disposable local instance:
+
+```sh
+REDIS_ENDPOINT=127.0.0.1:16379 composer test:redis-predis
+# Use this command only when that disposable primary is Redis 8.4 or later:
+REDIS_ENDPOINT=127.0.0.1:16379 REDIS_ATOMIC=1 composer test:redis-predis-atomic
+```
+
+### Pre-dispatch refusal evidence
+
+The existing neutral-error dataset now includes consume and inspect failures
+where the external script executor throws InvalidArgumentException before
+dispatch. Both must produce the exact UnsupportedPolicyException and preserve
+the original Throwable as the direct previous cause. The production mapping
+already satisfied this shared guarantee; these are test-only additions at the
+existing approved external execution seam, not a production correction.
+
+| Local evidence | Observed result |
+| --- | --- |
+| Pre-edit migration and existing integration baseline | 18 passed / 75 assertions; one explicit Redis 8.4 atomic skip |
+| Migration file after two refusal datasets | 18 passed / 46 assertions |
+| Predis/socket ordinary profile | 2 passed / 18 assertions; no skips |
+| Atomic profile discovery | Exactly two selected scenarios; runtime remains an existing Redis 8.4 CI gate |
+| Complete default suite on Redis 7.4.2 | 374 passed / 28,461 assertions; 51 existing topology/version skips |
+| PHPStan MAX, PHP syntax and strict Composer validation | Passed |
+
+Runtime: PHP 8.5.13, Pest 4.7.8, PHPUnit 12.5.33, PHPStan 2.4.0, Redis 7.4.2
+and Predis 3.8.0. The installed shared Redis source matched all 20 reviewed
+files. The installed unified core matched all 36 source files and its two
+imported conformance fixtures at `1b0b0d43d8ce6b425286fc86b0d0beac0da2505d`.
+Installing Predis added Predis 3.8.0 and PSR HTTP Message 2.0; all 63 previously
+installed dependency versions remained unchanged. This test-only work has
+passing baseline evidence and makes no historical RED/GREEN claim. The
+published revision's complete CI remains a separate acceptance gate.
+
+### Transport limits retained
+
+The common EVAL bridge dispatches once and does not use reservesTransportErrors
+for replay or more precise server-error classification. Predis therefore
+retains its documented conservative mutation/read failure classification;
+the socket executor's verified NOSCRIPT recovery, bounded redirects and
+known-rejection profile are not promised by the Predis profile. Predis close
+permanently ends that executor's lifetime, while socket close permits a later
+independent reconnection. These differences are preserved.
+
+PhpRedisExecutor is outside this consumer profile because it supports only
+integer-valued EVAL replies, while the limiter requires list replies. The new
+checks do not add cluster routing, failover guarantees, timing measurements,
+algorithm variants or performance claims. All changes remain on the existing
+unification branch; no release or main merge.
+
+Independent ordinary source/test review found no blocker in public quota
+oracles, both transport directions, cleanup ownership, explicit discovery or
+the Redis-version CI conditions. Atomic runtime acceptance remains the
+separate Redis 8.4 CI gate; review is not counted as executing that profile.

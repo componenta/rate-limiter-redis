@@ -77,6 +77,11 @@ jobs:
       - name: Verify installed shared Redis source
         run: diff -qr .integration-redis/src vendor/componenta/redis/src
       - run: composer test
+      - name: Predis and socket quota interoperability
+        run: composer test:redis-predis
+      - name: Predis and socket atomic quota interoperability
+        if: matrix.redis == '8.4'
+        run: composer test:redis-predis-atomic
       - run: composer analyse
 
   cluster:
