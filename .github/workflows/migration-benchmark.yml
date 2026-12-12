@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: componenta/redis
-          ref: a22ada5e8ba8c0077f62d67ca4dc8962f410ecd2
+          ref: 5b6419b56e24c0f20a1b9b9a358cb052ba431882
           path: .integration-redis
           persist-credentials: false
       - uses: shivammathur/setup-php@v2
@@ -43,7 +43,7 @@ jobs:
           set -euo pipefail
           test "$(git -C .integration-rate-limiter-baseline rev-parse HEAD)" = "fe0329e99b2e12501adacdb9ca7ce6d0c849618b"
           test "$(git -C .integration-core rev-parse HEAD)" = "1b0b0d43d8ce6b425286fc86b0d0beac0da2505d"
-          test "$(git -C .integration-redis rev-parse HEAD)" = "a22ada5e8ba8c0077f62d67ca4dc8962f410ecd2"
+          test "$(git -C .integration-redis rev-parse HEAD)" = "5b6419b56e24c0f20a1b9b9a358cb052ba431882"
           cmp .integration-rate-limiter-baseline/resources/lua/transition.lua resources/lua/transition.lua
           composer validate --strict
           composer config --json repositories.unified-core '{"type":"path","url":".integration-core","options":{"symlink":false,"versions":{"componenta/rate-limiter":"1.0.0"}}}'

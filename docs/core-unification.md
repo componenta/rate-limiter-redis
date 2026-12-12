@@ -16,7 +16,7 @@ Previous published graph: [CI](https://github.com/componenta/rate-limiter-redis/
 
 ## Shared Redis migration — 2026-12-12
 
-The existing unification branch, not main, now requires componenta/redis ^1.0. All jobs pin the shared Redis source at a22ada5e8ba8c0077f62d67ca4dc8962f410ecd2 via an exact-source CI-only Composer path repository. The original stable and unified Rate Limiter core matrix remains intact. No production path repository or stability flag is added.
+The existing unification branch, not main, now requires componenta/redis ^1.0. All jobs pin the shared Redis source at 5b6419b56e24c0f20a1b9b9a358cb052ba431882 via an exact-source CI-only Composer path repository. The original stable and unified Rate Limiter core matrix remains intact. No production path repository or stability flag is added.
 
 The eight duplicated files (RedisKeyspace, RedisScriptExecutorInterface, RedisSocketExecutor, ClusterSlot, DnsName, RedisError, RespConnection and TlsCertificateIdentity) are removed from the consumer. Its six remaining PHP source files retain the policy protocol and quota invariants. Shared RedisKeyspace composes the original physical key using BucketKey::digest; the original Rate Limiter prefix/tag grammar is enforced at backend construction. The packaged transition.lua blob remains 30a4926bf66c28fa02af4645b658fb440162f0b9; its Redis calls use pcall, with domain failures returned as arrays, so the trusted script explicitly reserves transport-only error codes. Neutral failures map to domain failures with the original previous cause. A local configuration rejection is unsupported, proven OOM is capacity, proven CROSSSLOT is unsupported, other proven nonexecution is backend failure; ambiguous writes remain indeterminate. A reply is validated at a mixed boundary, including scalar and non-list rejection. No persisted record or quota semantics change.
 
@@ -41,3 +41,9 @@ The tests and benchmarks were adapted to the common API; existing direct transpo
 | 16 | 343.052 / 390.405 / 405.555 | 327.214 / 368.083 / 388.213 | 1.0013 |
 
 Percentiles are medians of trial percentiles. The single-key paired mean ratio is 0.8909, but individual ratios ranged 0.8268–1.1740 and its upper tail percentiles increased; no robust acceleration claim follows from this sample. The 16-key paired mean ratio is approximately unchanged (0.13% higher), with lower median trial percentiles. Full paired observations are in the workflow JSON artifact. The scope is successful fixed-window debits, not all policies, contention, cluster routing or production performance. No threshold or source behavior was changed. All changes remain in the existing unification branch.
+
+## Shared keyspace optimization integration — 2026-12-12
+
+CI and the existing paired migration benchmark now pin `componenta/redis` at `5b6419b56e24c0f20a1b9b9a358cb052ba431882` on its unification branch. The shared immutable keyspace computes its prefix once; Rate Limiter key bytes, Lua, routing, failure classification and Composer constraints are unchanged.
+
+Local candidate acceptance at consumer `7b5e96b`: PHP 8.5.13 and disposable Redis 7.4.2, 372 passed / 28,455 assertions, PHPStan and platform requirements passed. All installed Redis source files matched the candidate by SHA-256, including RedisKeyspace `3583f87d162d9fcda627659bd6f2802a9e0b486bd117c31abc89cba5568f7c07`. The 51 explicit environment skips need Redis 8.4 or cluster, replication, persistence and TLS fixtures; they are not counted as passed. Existing full CI still owns those gates. The isolated method benchmark does not establish a limiter throughput improvement. No main merge or release.
