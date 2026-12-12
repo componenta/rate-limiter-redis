@@ -92,3 +92,28 @@ test('shared keyspace configurations remain subject to the backend namespace con
     'oversized prefix' => [new RedisKeyspace(str_repeat('p', 129))],
     'invalid domain tag' => [new RedisKeyspace('prefix', 'tag with spaces')],
 ]);
+
+
+test('a custom Redis executor cannot certify a quota result with a scalar or non-list reply', function (
+    string|int|array|null $reply,
+): void {
+    $transport = new class($reply) implements RedisScriptExecutorInterface {
+        public function __construct(private string|int|array|null $reply) {}
+
+        public function executeScript(RedisScript $script, array $keys, array $arguments, RedisOperationEffect $effect): string|int|array|null
+        {
+            return $this->reply;
+        }
+    };
+    $backend = new RedisBackend($transport);
+    $bucket = BucketKey::from('api', 'user');
+    $policy = new FixedWindowPolicy(3, 1000);
+
+    expect(fn () => $backend->consume($bucket, $policy, 1))->toThrow(IndeterminateOperationException::class)
+        ->and(fn () => $backend->inspect($bucket, $policy))->toThrow(BackendFailureException::class);
+})->with([
+    'integer' => [1],
+    'string' => ['ok'],
+    'null' => [null],
+    'associative array' => [['result' => 'ok']],
+]);

@@ -392,11 +392,7 @@ final class Engine
                 ? new IndeterminateOperationException('Unexpected executor failure; operation may have committed.', 0, $e)
                 : new BackendFailureException('Unexpected executor inspection failure.', 0, $e);
         }
-        if (!is_array($response) || !array_is_list($response)) {
-            throw $mutating
-                ? new IndeterminateOperationException('Malformed Redis response.')
-                : new BackendFailureException('Malformed Redis response.');
-        }
+        $response = self::validateReply($response, $mutating);
         if (count($response) === 2 && $response[0] === 'error') {
             throw match ($response[1]) {
                 'mismatch' => new PolicyMismatchException('Active Redis bucket uses another policy.'),
@@ -410,6 +406,18 @@ final class Engine
                     : new BackendFailureException('Unknown Redis inspection result.'),
             };
         }
+        return $response;
+    }
+
+    /** @return list<mixed> */
+    private static function validateReply(mixed $response, bool $mutating): array
+    {
+        if (!is_array($response) || !array_is_list($response)) {
+            throw $mutating
+                ? new IndeterminateOperationException('Malformed Redis response.')
+                : new BackendFailureException('Malformed Redis response.');
+        }
+
         return $response;
     }
 }
