@@ -32,10 +32,23 @@ jobs:
           ref: 1b0b0d43d8ce6b425286fc86b0d0beac0da2505d
           path: .integration-core
           persist-credentials: false
+      - name: Checkout the exact shared Redis package
+        uses: actions/checkout@v4
+        with:
+          repository: componenta/redis
+          ref: a22ada5e8ba8c0077f62d67ca4dc8962f410ecd2
+          path: .integration-redis
+          persist-credentials: false
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
           tools: composer:v2
+      - name: Configure the unpublished Redis dependency
+        run: |
+          set -euo pipefail
+          test "$(git -C .integration-redis rev-parse HEAD)" = "a22ada5e8ba8c0077f62d67ca4dc8962f410ecd2"
+          composer validate --strict
+          composer config --json repositories.unified-redis '{"type":"path","url":".integration-redis","options":{"symlink":false,"versions":{"componenta/redis":"1.0.0"}}}'
       - run: composer install --no-interaction --prefer-dist
         if: matrix.core == 'stable'
       - name: Install the unpublished core in the disposable checkout
@@ -61,6 +74,8 @@ jobs:
           cmp .integration-core/tests/BackendConformance.php vendor/componenta/rate-limiter/tests/BackendConformance.php
           cmp .integration-core/tests/TestClock.php vendor/componenta/rate-limiter/tests/TestClock.php
           composer check-platform-reqs
+      - name: Verify installed shared Redis source
+        run: diff -qr .integration-redis/src vendor/componenta/redis/src
       - run: composer test
       - run: composer analyse
 
@@ -71,6 +86,13 @@ jobs:
       REDIS_TEST_ADMIN: '1'
     steps:
       - uses: actions/checkout@v4
+      - name: Checkout the exact shared Redis package
+        uses: actions/checkout@v4
+        with:
+          repository: componenta/redis
+          ref: a22ada5e8ba8c0077f62d67ca4dc8962f410ecd2
+          path: .integration-redis
+          persist-credentials: false
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.4'
@@ -98,7 +120,15 @@ jobs:
             sleep 1
           done
           docker exec rl-redis-7000 redis-cli -p 7000 cluster info | grep -q 'cluster_state:ok'
+      - name: Configure the unpublished Redis dependency
+        run: |
+          set -euo pipefail
+          test "$(git -C .integration-redis rev-parse HEAD)" = "a22ada5e8ba8c0077f62d67ca4dc8962f410ecd2"
+          composer validate --strict
+          composer config --json repositories.unified-redis '{"type":"path","url":".integration-redis","options":{"symlink":false,"versions":{"componenta/redis":"1.0.0"}}}'
       - run: composer install --no-interaction --prefer-dist
+      - name: Verify installed shared Redis source
+        run: diff -qr .integration-redis/src vendor/componenta/redis/src
       - run: composer test -- --filter=ClusterTest
       - if: always()
         run: docker rm -f rl-redis-7000 rl-redis-7001 rl-redis-7002 || true
@@ -110,6 +140,13 @@ jobs:
       REDIS_TEST_ADMIN: '1'
     steps:
       - uses: actions/checkout@v4
+      - name: Checkout the exact shared Redis package
+        uses: actions/checkout@v4
+        with:
+          repository: componenta/redis
+          ref: a22ada5e8ba8c0077f62d67ca4dc8962f410ecd2
+          path: .integration-redis
+          persist-credentials: false
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.4'
@@ -124,7 +161,15 @@ jobs:
             sleep 1
           done
           docker exec rl-replica redis-cli -p 7101 info replication | grep -q 'master_link_status:up'
+      - name: Configure the unpublished Redis dependency
+        run: |
+          set -euo pipefail
+          test "$(git -C .integration-redis rev-parse HEAD)" = "a22ada5e8ba8c0077f62d67ca4dc8962f410ecd2"
+          composer validate --strict
+          composer config --json repositories.unified-redis '{"type":"path","url":".integration-redis","options":{"symlink":false,"versions":{"componenta/redis":"1.0.0"}}}'
       - run: composer install --no-interaction --prefer-dist
+      - name: Verify installed shared Redis source
+        run: diff -qr .integration-redis/src vendor/componenta/redis/src
       - run: composer test -- --filter=ReplicationTest
       - if: always()
         run: docker rm -f rl-primary rl-replica || true
@@ -147,12 +192,27 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Checkout the exact shared Redis package
+        uses: actions/checkout@v4
+        with:
+          repository: componenta/redis
+          ref: a22ada5e8ba8c0077f62d67ca4dc8962f410ecd2
+          path: .integration-redis
+          persist-credentials: false
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.4'
           tools: composer:v2
           coverage: pcov
+      - name: Configure the unpublished Redis dependency
+        run: |
+          set -euo pipefail
+          test "$(git -C .integration-redis rev-parse HEAD)" = "a22ada5e8ba8c0077f62d67ca4dc8962f410ecd2"
+          composer validate --strict
+          composer config --json repositories.unified-redis '{"type":"path","url":".integration-redis","options":{"symlink":false,"versions":{"componenta/redis":"1.0.0"}}}'
       - run: composer install --no-interaction --prefer-dist
+      - name: Verify installed shared Redis source
+        run: diff -qr .integration-redis/src vendor/componenta/redis/src
       - run: composer test:coverage
       - run: composer bench
       - name: Measure Cluster slot resolution (PHP only)
@@ -206,6 +266,13 @@ jobs:
       REDIS_TLS_ENDPOINT: 'localhost:7200'
     steps:
       - uses: actions/checkout@v4
+      - name: Checkout the exact shared Redis package
+        uses: actions/checkout@v4
+        with:
+          repository: componenta/redis
+          ref: a22ada5e8ba8c0077f62d67ca4dc8962f410ecd2
+          path: .integration-redis
+          persist-credentials: false
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.4'
@@ -214,7 +281,15 @@ jobs:
           coverage: pcov
       - name: Generate ephemeral certificates and start mutual TLS Redis
         run: bash .github/scripts/start-tls-redis.sh
+      - name: Configure the unpublished Redis dependency
+        run: |
+          set -euo pipefail
+          test "$(git -C .integration-redis rev-parse HEAD)" = "a22ada5e8ba8c0077f62d67ca4dc8962f410ecd2"
+          composer validate --strict
+          composer config --json repositories.unified-redis '{"type":"path","url":".integration-redis","options":{"symlink":false,"versions":{"componenta/redis":"1.0.0"}}}'
       - run: composer install --no-interaction --prefer-dist
+      - name: Verify installed shared Redis source
+        run: diff -qr .integration-redis/src vendor/componenta/redis/src
       - run: composer test:coverage -- --min=95
       - if: always()
         run: docker rm -f rl-tls || true
@@ -237,6 +312,13 @@ jobs:
       REDIS_TLS_ENDPOINT: 'localhost:7200'
     steps:
       - uses: actions/checkout@v4
+      - name: Checkout the exact shared Redis package
+        uses: actions/checkout@v4
+        with:
+          repository: componenta/redis
+          ref: a22ada5e8ba8c0077f62d67ca4dc8962f410ecd2
+          path: .integration-redis
+          persist-credentials: false
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.4'
@@ -245,7 +327,15 @@ jobs:
           coverage: pcov
       - name: Generate ephemeral certificates and start mutual TLS Redis
         run: bash .github/scripts/start-tls-redis.sh
+      - name: Configure the unpublished Redis dependency
+        run: |
+          set -euo pipefail
+          test "$(git -C .integration-redis rev-parse HEAD)" = "a22ada5e8ba8c0077f62d67ca4dc8962f410ecd2"
+          composer validate --strict
+          composer config --json repositories.unified-redis '{"type":"path","url":".integration-redis","options":{"symlink":false,"versions":{"componenta/redis":"1.0.0"}}}'
       - run: composer install --no-interaction --prefer-dist
+      - name: Verify installed shared Redis source
+        run: diff -qr .integration-redis/src vendor/componenta/redis/src
       - run: composer test:mutation -- --parallel --processes=4 --min=90
       - if: always()
         run: docker rm -f rl-tls || true
@@ -262,6 +352,13 @@ jobs:
       REDIS_ATOMIC: ${{ matrix.redis == '8.4' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
+      - name: Checkout the exact shared Redis package
+        uses: actions/checkout@v4
+        with:
+          repository: componenta/redis
+          ref: a22ada5e8ba8c0077f62d67ca4dc8962f410ecd2
+          path: .integration-redis
+          persist-credentials: false
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.4'
@@ -276,7 +373,15 @@ jobs:
             sleep 1
           done
           docker exec rl-persistence redis-cli -p 7300 ping | grep -q PONG
+      - name: Configure the unpublished Redis dependency
+        run: |
+          set -euo pipefail
+          test "$(git -C .integration-redis rev-parse HEAD)" = "a22ada5e8ba8c0077f62d67ca4dc8962f410ecd2"
+          composer validate --strict
+          composer config --json repositories.unified-redis '{"type":"path","url":".integration-redis","options":{"symlink":false,"versions":{"componenta/redis":"1.0.0"}}}'
       - run: composer install --no-interaction --prefer-dist
+      - name: Verify installed shared Redis source
+        run: diff -qr .integration-redis/src vendor/componenta/redis/src
       - run: composer test -- --filter=PersistenceTest
         env:
           REDIS_PERSISTENCE_PHASE: seed
@@ -304,6 +409,13 @@ jobs:
       REDIS_TEST_ADMIN: '1'
     steps:
       - uses: actions/checkout@v4
+      - name: Checkout the exact shared Redis package
+        uses: actions/checkout@v4
+        with:
+          repository: componenta/redis
+          ref: a22ada5e8ba8c0077f62d67ca4dc8962f410ecd2
+          path: .integration-redis
+          persist-credentials: false
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.4'
@@ -334,7 +446,15 @@ jobs:
             sleep 1
           done
           docker exec rl-failover-7400 redis-cli -p 7400 cluster info | grep -q 'cluster_state:ok'
+      - name: Configure the unpublished Redis dependency
+        run: |
+          set -euo pipefail
+          test "$(git -C .integration-redis rev-parse HEAD)" = "a22ada5e8ba8c0077f62d67ca4dc8962f410ecd2"
+          composer validate --strict
+          composer config --json repositories.unified-redis '{"type":"path","url":".integration-redis","options":{"symlink":false,"versions":{"componenta/redis":"1.0.0"}}}'
       - run: composer install --no-interaction --prefer-dist
+      - name: Verify installed shared Redis source
+        run: diff -qr .integration-redis/src vendor/componenta/redis/src
       - run: composer test -- --filter=ClusterFailoverTest
       - if: always()
         run: |
