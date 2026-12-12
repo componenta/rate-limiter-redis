@@ -5,8 +5,9 @@ declare(strict_types=1);
 use Componenta\RateLimiter\{BucketKey, RateLimitBatch, RateLimitCharge};
 use Componenta\RateLimiter\Exception\PolicyMismatchException;
 use Componenta\RateLimiter\Policy\{FixedWindowPolicy, GcraPolicy, SlidingWindowCounterPolicy, SlidingWindowLogPolicy, TokenBucketPolicy};
-use Componenta\RateLimiter\Redis\{RedisAtomicBackend, RedisBackend, RedisKeyspace};
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+use Componenta\RateLimiter\Redis\{RedisAtomicBackend, RedisBackend};
+use Componenta\Redis\RedisKeyspace;
+use Componenta\Redis\Transport\RedisSocketExecutor;
 
 function integrationExecutor(): RedisSocketExecutor
 {

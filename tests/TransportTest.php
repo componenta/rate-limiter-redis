@@ -2,8 +2,11 @@
 
 declare(strict_types=1);
 
-use Componenta\RateLimiter\Exception\{BackendFailureException, IndeterminateOperationException};
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+require_once __DIR__ . '/Support/ScriptFixture.php';
+
+use Componenta\RateLimiter\Exception\IndeterminateOperationException;
+use Componenta\Redis\Exception\{RedisIndeterminateException, RedisNotExecutedException, RedisReadFailedException};
+use Componenta\Redis\Transport\RedisSocketExecutor;
 
 /** @return list<string> */
 function readCommand($connection): array
@@ -93,7 +96,7 @@ test('NOSCRIPT triggers one EVAL and normal success, not a second debit', functi
         }
         fwrite($connection, "*1\r\n$2\r\nok\r\n");
     }, static function (RedisSocketExecutor $executor) use ($script): void {
-        expect($executor->execute($script,['key'],[],true))->toBe(['ok']);
+        expect(executeFixtureScript($executor, $script,['key'],[],true))->toBe(['ok']);
     });
 });
 
@@ -118,7 +121,7 @@ test('script digest reuse preserves exact script identity and bounds retained so
     }, static function (RedisSocketExecutor $executor) use ($scripts, $atLimit): void {
         $cache = new ReflectionProperty(RedisSocketExecutor::class, 'scriptDigestCache');
         foreach ($scripts as $i => $script) {
-            expect($executor->execute($script, ['key'], [], true))->toBe(['ok']);
+            expect(executeFixtureScript($executor, $script, ['key'], [], true))->toBe(['ok']);
             $retained = $i === 5 ? $atLimit : $script;
             // Directly verify the bounded cache contract, including that
             // an over-limit script does not retain its source.
@@ -142,7 +145,7 @@ test('lost mutation response is indeterminate and never replayed', function (): 
             throw new RuntimeException('Mutation was retried after response loss.');
         }
     }, static function (RedisSocketExecutor $executor): void {
-        expect(fn () => $executor->execute('return {"ok"}',['key'],[],true))->toThrow(IndeterminateOperationException::class);
+        expect(fn () => executeFixtureScript($executor, 'return {"ok"}',['key'],[],true))->toThrow(RedisIndeterminateException::class);
     });
 });
 
@@ -151,7 +154,7 @@ test('lost read response is not a possible quota debit', function (): void {
         readCommand($connection);
         fclose($connection);
     }, static function (RedisSocketExecutor $executor): void {
-        expect(fn () => $executor->execute('return {"ok"}',['key'],[],false))->toThrow(BackendFailureException::class);
+        expect(fn () => executeFixtureScript($executor, 'return {"ok"}',['key'],[],false))->toThrow(RedisReadFailedException::class);
     });
 });
 
@@ -159,7 +162,7 @@ test('lost read response is not a possible quota debit', function (): void {
 test('standalone mode rejects valid cluster redirects as known failures without following them', function (string $redirect, bool $mutating): void {
     $script = 'return {"ok"}';
     $key = '{standalone}:key';
-    $slot = \Componenta\RateLimiter\Redis\Internal\ClusterSlot::of($key);
+    $slot = \Componenta\Redis\RedisHashSlot::of($key);
     fakeRedisPair(static function ($listeners, $nodes) use ($redirect, $script, $key, $slot): void {
         $seed = acceptClusterPeer($listeners[0]);
         requireRedisCommand($seed, ['EVALSHA', sha1($script), '1', $key]);
@@ -173,14 +176,14 @@ test('standalone mode rejects valid cluster redirects as known failures without 
         fclose($seed);
     }, static function ($nodes) use ($script, $key, $mutating): void {
         $executor = new RedisSocketExecutor($nodes[0]);
-        expect(fn () => $executor->execute($script, [$key], [], $mutating))
-            ->toThrow(BackendFailureException::class, 'Redis Cluster redirect requires cluster mode.');
+        expect(fn () => executeFixtureScript($executor, $script, [$key], [], $mutating))
+            ->toThrow(RedisNotExecutedException::class, 'Redis Cluster redirect requires cluster mode.');
     });
 })->with([['MOVED', true], ['ASK', true], ['MOVED', false], ['ASK', false]]);
 
 test('malformed redirect metadata cannot certify a known mutation rejection in either mode', function (bool $cluster, string $redirect, string $target, int $slotDelta, bool $canonical, bool $mutating): void {
     $key = '{standalone}:key';
-    $slot = \Componenta\RateLimiter\Redis\Internal\ClusterSlot::of($key);
+    $slot = \Componenta\Redis\RedisHashSlot::of($key);
     fakeRedis(static function ($connection, $listener) use ($redirect, $target, $slot, $slotDelta, $canonical): void {
         readCommand($connection);
         $reported = (string) (($slot + $slotDelta) % 16384);
@@ -195,8 +198,8 @@ test('malformed redirect metadata cannot certify a known mutation rejection in e
             throw new RuntimeException('Malformed redirect did not close the connection without replay.');
         }
     }, static function (RedisSocketExecutor $executor) use ($key, $mutating): void {
-        expect(fn () => $executor->execute('return {}', [$key], [], $mutating))
-            ->toThrow($mutating ? IndeterminateOperationException::class : BackendFailureException::class);
+        expect(fn () => executeFixtureScript($executor, 'return {}', [$key], [], $mutating))
+            ->toThrow($mutating ? RedisIndeterminateException::class : RedisReadFailedException::class);
     }, options: ['cluster' => $cluster]);
 })->with([
     [false, 'MOVED', '127.0.0.1:6379', 1, true, true],
@@ -214,8 +217,8 @@ test('malformed redirect metadata cannot certify a known mutation rejection in e
 test('standalone redirect validation covers every key in a multi-key operation', function (string $redirect, bool $sameSlot): void {
     $script = 'return {"ok"}';
     $keys = ['{one}:a', $sameSlot ? '{one}:b' : '{two}:b'];
-    $slot = \Componenta\RateLimiter\Redis\Internal\ClusterSlot::of($keys[0]);
-    expect(\Componenta\RateLimiter\Redis\Internal\ClusterSlot::of($keys[1]) === $slot)->toBe($sameSlot);
+    $slot = \Componenta\Redis\RedisHashSlot::of($keys[0]);
+    expect(\Componenta\Redis\RedisHashSlot::of($keys[1]) === $slot)->toBe($sameSlot);
 
     fakeRedisPair(static function ($listeners, $nodes) use ($redirect, $script, $keys, $slot): void {
         $seed = acceptClusterPeer($listeners[0]);
@@ -230,8 +233,8 @@ test('standalone redirect validation covers every key in a multi-key operation',
         fclose($seed);
     }, static function ($nodes) use ($script, $keys, $sameSlot): void {
         $executor = new RedisSocketExecutor($nodes[0]);
-        expect(fn () => $executor->execute($script, $keys, [], true))
-            ->toThrow($sameSlot ? BackendFailureException::class : IndeterminateOperationException::class);
+        expect(fn () => executeFixtureScript($executor, $script, $keys, [], true))
+            ->toThrow($sameSlot ? RedisNotExecutedException::class : RedisIndeterminateException::class);
     });
 })->with([['MOVED', true], ['MOVED', false], ['ASK', true], ['ASK', false]]);
 
@@ -249,7 +252,7 @@ test('confirmed server rejection is not an indeterminate mutation or retry', fun
             throw new RuntimeException('Unexpected reconnect.');
         }
     }, static function (RedisSocketExecutor $executor): void {
-        expect(fn () => $executor->execute('return {"ok"}',['key'],[],true))->toThrow(BackendFailureException::class);
+        expect(fn () => executeFixtureScript($executor, 'return {"ok"}',['key'],[],true))->toThrow(RedisNotExecutedException::class);
     });
 })->with([
     'READONLY Can not run script with write flag on readonly replica',
@@ -269,9 +272,9 @@ test('inherited executor rejects operations after fork', function (): void {
     }
     if ($pid === 0) {
         try {
-            $executor->execute('return {"ok"}',['key'],[],true);
+            executeFixtureScript($executor, 'return {"ok"}',['key'],[],true);
             exit(1);
-        } catch (BackendFailureException $e) {
+        } catch (RedisNotExecutedException $e) {
             if ($e->getMessage() !== 'Create a new Redis executor after fork.') {
                 exit(2);
             }
@@ -319,7 +322,7 @@ test('overlapping execution and close cannot disturb an active Redis request', f
         try {
             pcntl_signal(SIGUSR1, static function () use ($executor, $script, &$errors): void {
                 try {
-                    $executor->execute($script, ['overlap'], [], true);
+                    executeFixtureScript($executor, $script, ['overlap'], [], true);
                     $errors[] = 'unexpected execution';
                 } catch (Throwable $e) {
                     $errors[] = [$e::class, $e->getMessage()];
@@ -333,12 +336,12 @@ test('overlapping execution and close cannot disturb an active Redis request', f
             }, true);
             pcntl_async_signals(true);
 
-            expect($executor->execute($script, ['first'], [], true))->toBe(['ok']);
+            expect(executeFixtureScript($executor, $script, ['first'], [], true))->toBe(['ok']);
             expect($errors)->toBe([
-                [BackendFailureException::class, 'Redis executor is already executing an operation.'],
+                [RedisNotExecutedException::class, 'Redis executor is already executing an operation.'],
                 [LogicException::class, 'Cannot close an active Redis executor.'],
             ]);
-            expect($executor->execute($script, ['second'], [], true))->toBe(['done']);
+            expect(executeFixtureScript($executor, $script, ['second'], [], true))->toBe(['done']);
             $executor->close();
         } finally {
             pcntl_signal(SIGUSR1, $previousHandler);
@@ -352,7 +355,7 @@ test('lost actual Redis commit acknowledgement is never replayed', function (): 
     if ($endpoint === false || $endpoint === '') {
         test()->markTestSkipped('Requires real Redis.');
     }
-    $space = new \Componenta\RateLimiter\Redis\RedisKeyspace('lost-reply:' . bin2hex(random_bytes(8)));
+    $space = new \Componenta\Redis\RedisKeyspace('lost-reply:' . bin2hex(random_bytes(8)));
     $backend = new \Componenta\RateLimiter\Redis\RedisBackend(new RedisSocketExecutor($endpoint),$space);
     $key = \Componenta\RateLimiter\BucketKey::from('api','lost-reply');
     $policy = new \Componenta\RateLimiter\Policy\FixedWindowPolicy(3,60000);
@@ -361,7 +364,7 @@ test('lost actual Redis commit acknowledgement is never replayed', function (): 
     try {
         fakeRedis(static function ($connection,$listener) use ($endpoint): void {
             $command = readCommand($connection);
-            $primary = new \Componenta\RateLimiter\Redis\Internal\RespConnection('tcp://' . $endpoint,1.0,1.0);
+            $primary = new \Componenta\Redis\Transport\Internal\RespConnection('tcp://' . $endpoint,1.0,1.0);
             $reply = $primary->request($command);
             if ($reply !== ['ok','1','0','2','60000']) {
                 throw new RuntimeException('Expected an actual committed Redis debit.');
@@ -393,8 +396,8 @@ test('RESP parser handles fragmented lines and bulk strings on a reused connecti
         readCommand($connection);
         fwrite($connection,"*1\r\n$2\r\nok\r\n");
     }, static function (RedisSocketExecutor $executor): void {
-        expect($executor->execute('return {}',['key'],[],true))->toBe(['ok','4503599627370495']);
-        expect($executor->execute('return {}',['key'],[],true))->toBe(['ok']);
+        expect(executeFixtureScript($executor, 'return {}',['key'],[],true))->toBe(['ok','4503599627370495']);
+        expect(executeFixtureScript($executor, 'return {}',['key'],[],true))->toBe(['ok']);
     });
 });
 
@@ -403,7 +406,7 @@ test('unexpected trailing RESP data does not become a later successful mutation'
         readCommand($connection);
         fwrite($connection,"*1\r\n$2\r\nok\r\n*1\r\n$2\r\nok\r\n");
     }, static function (RedisSocketExecutor $executor): void {
-        expect(fn()=> $executor->execute('return {}',['key'],[],true))->toThrow(IndeterminateOperationException::class);
+        expect(fn()=> executeFixtureScript($executor, 'return {}',['key'],[],true))->toThrow(RedisIndeterminateException::class);
     });
 });
 
@@ -429,8 +432,8 @@ test('trailing bytes in PHP stream read-ahead cannot authorize a second script i
             throw new RuntimeException('Trailing buffered data permitted a replay or an open connection.');
         }
     }, static function (RedisSocketExecutor $executor) use ($mutating): void {
-        expect(fn () => $executor->execute('return {}', ['key'], [], $mutating))
-            ->toThrow($mutating ? IndeterminateOperationException::class : BackendFailureException::class);
+        expect(fn () => executeFixtureScript($executor, 'return {}', ['key'], [], $mutating))
+            ->toThrow($mutating ? RedisIndeterminateException::class : RedisReadFailedException::class);
     });
 })->with([[true, true], [true, false], [false, true], [false, false]]);
 
@@ -440,7 +443,7 @@ test('oversized RESP line is rejected without trusting the mutation reply', func
         readCommand($connection);
         @fwrite($connection,'+' . str_repeat('x',5000) . "\r\n");
     }, static function (RedisSocketExecutor $executor): void {
-        expect(fn()=> $executor->execute('return {}',['key'],[],true))->toThrow(IndeterminateOperationException::class);
+        expect(fn()=> executeFixtureScript($executor, 'return {}',['key'],[],true))->toThrow(RedisIndeterminateException::class);
     });
 });
 
@@ -452,7 +455,7 @@ test('server rejecting an unknown script after EVAL is not automatically replaye
         readCommand($connection);
         fwrite($connection,"-ERR Unexpected execution error\r\n");
     }, static function (RedisSocketExecutor $executor): void {
-        expect(fn()=> $executor->execute('return {}',['key'],[],true))->toThrow(IndeterminateOperationException::class);
+        expect(fn()=> executeFixtureScript($executor, 'return {}',['key'],[],true))->toThrow(RedisIndeterminateException::class);
     });
 });
 
@@ -461,7 +464,7 @@ test('malformed reply lengths, nested arrays and bulk terminators are rejected',
         readCommand($connection);
         fwrite($connection,$reply);
     }, static function (RedisSocketExecutor $executor): void {
-        expect(fn()=> $executor->execute('return {}',['key'],[],true))->toThrow(IndeterminateOperationException::class);
+        expect(fn()=> executeFixtureScript($executor, 'return {}',['key'],[],true))->toThrow(RedisIndeterminateException::class);
     });
 })->with(["*260\r\n","*1\r\n$257\r\n","*1\r\n*0\r\n","*1\r\n$2\r\nokxx","*1\r\n$01\r\nx\r\n","*1\r\n-ERR nested\r\n","?unknown\r\n"]);
 
@@ -484,10 +487,10 @@ test('RESP parser preserves exact wire bounds and types across reused connection
         fwrite($connection, "*0\r\n");
     }, static function (RedisSocketExecutor $executor) use ($maximum, $bulk, $line): void {
         $script = 'return {}';
-        expect($executor->execute($script, ['key'], [], false))->toBe([0, $maximum, null, $bulk]);
-        expect($executor->execute($script, ['key'], [], false))->toBe([$line]);
-        expect($executor->execute($script, ['key'], [], false))->toBe(array_fill(0, 259, ''));
-        expect($executor->execute($script, ['key'], [], false))->toBe([]);
+        expect(executeFixtureScript($executor, $script, ['key'], [], false))->toBe([0, $maximum, null, $bulk]);
+        expect(executeFixtureScript($executor, $script, ['key'], [], false))->toBe([$line]);
+        expect(executeFixtureScript($executor, $script, ['key'], [], false))->toBe(array_fill(0, 259, ''));
+        expect(executeFixtureScript($executor, $script, ['key'], [], false))->toBe([]);
     });
 });
 
@@ -500,8 +503,8 @@ test('out-of-range or noncanonical RESP integers and control lines never certify
             throw new RuntimeException('Malformed reply did not close the connection without replay.');
         }
     }, static function (RedisSocketExecutor $executor): void {
-        expect(fn () => $executor->execute('return {}', ['key'], [], true))
-            ->toThrow(IndeterminateOperationException::class);
+        expect(fn () => executeFixtureScript($executor, 'return {}', ['key'], [], true))
+            ->toThrow(RedisIndeterminateException::class);
     });
 })->with([
     ["*1\r\n:4503599627370496\r\n"],
@@ -530,7 +533,7 @@ test('a refused connection cannot have committed a quota operation', function ()
         return true;
     });
     try {
-        expect(fn()=> $executor->execute('return {}',['key'],[],true))->toThrow(BackendFailureException::class);
+        expect(fn()=> executeFixtureScript($executor, 'return {}',['key'],[],true))->toThrow(RedisNotExecutedException::class);
     } finally {
         restore_error_handler();
     }
@@ -595,7 +598,7 @@ function requireRedisCommand($connection,array $expected):void
 test('empty-host MOVED is cached; a lost acknowledgement invalidates routing without replay', function ():void {
     $script='return {"ok"}';
     $command=['EVALSHA',sha1($script),'1','{key}:a'];
-    $slot=\Componenta\RateLimiter\Redis\Internal\ClusterSlot::of('{key}:a');
+    $slot=\Componenta\Redis\RedisHashSlot::of('{key}:a');
     fakeRedisPair(static function($listeners,$nodes)use($command,$slot):void {
         $seed=acceptClusterPeer($listeners[0]);
         requireRedisCommand($seed,$command);
@@ -616,17 +619,17 @@ test('empty-host MOVED is cached; a lost acknowledgement invalidates routing wit
         fclose($seed);
     },static function($nodes)use($script):void {
         $executor=new RedisSocketExecutor($nodes[0],cluster:true,clusterNodes:$nodes,commandTimeout:1.0);
-        expect($executor->execute($script,['{key}:a'],[],true))->toBe(['ok']);
-        expect($executor->execute($script,['{key}:a'],[],true))->toBe(['ok']);
-        expect(fn()=> $executor->execute($script,['{key}:a'],[],true))->toThrow(IndeterminateOperationException::class);
-        expect($executor->execute($script,['{key}:a'],[],true))->toBe(['ok']);
+        expect(executeFixtureScript($executor, $script,['{key}:a'],[],true))->toBe(['ok']);
+        expect(executeFixtureScript($executor, $script,['{key}:a'],[],true))->toBe(['ok']);
+        expect(fn()=> executeFixtureScript($executor, $script,['{key}:a'],[],true))->toThrow(RedisIndeterminateException::class);
+        expect(executeFixtureScript($executor, $script,['{key}:a'],[],true))->toBe(['ok']);
     });
 });
 
 test('ASK and NOSCRIPT require ASKING before each redirected invocation and do not cache temporary ownership', function ():void {
     $script='return {"ok"}';
     $command=['EVALSHA',sha1($script),'1','{key}:a'];
-    $slot=\Componenta\RateLimiter\Redis\Internal\ClusterSlot::of('{key}:a');
+    $slot=\Componenta\Redis\RedisHashSlot::of('{key}:a');
     fakeRedisPair(static function($listeners,$nodes)use($command,$script,$slot):void {
         $seed=acceptClusterPeer($listeners[0]);
         requireRedisCommand($seed,$command);
@@ -646,15 +649,15 @@ test('ASK and NOSCRIPT require ASKING before each redirected invocation and do n
         fclose($seed);
     },static function($nodes)use($script):void {
         $executor=new RedisSocketExecutor($nodes[0],cluster:true,clusterNodes:$nodes,commandTimeout:1.0);
-        expect($executor->execute($script,['{key}:a'],[],true))->toBe(['ok']);
-        expect($executor->execute($script,['{key}:a'],[],true))->toBe(['ok']);
+        expect(executeFixtureScript($executor, $script,['{key}:a'],[],true))->toBe(['ok']);
+        expect(executeFixtureScript($executor, $script,['{key}:a'],[],true))->toBe(['ok']);
     });
 });
 
 test('cluster redirect target allowlist slot and redirect budget are enforced before connecting', function(string $scenario):void {
     $script='return {"ok"}';
     $command=['EVALSHA',sha1($script),'1','{key}:a'];
-    $slot=\Componenta\RateLimiter\Redis\Internal\ClusterSlot::of('{key}:a');
+    $slot=\Componenta\Redis\RedisHashSlot::of('{key}:a');
     fakeRedisPair(static function($listeners,$nodes)use($command,$slot,$scenario):void {
         $seed=acceptClusterPeer($listeners[0]);
         requireRedisCommand($seed,$command);
@@ -671,8 +674,8 @@ test('cluster redirect target allowlist slot and redirect budget are enforced be
         $executor=new RedisSocketExecutor($nodes[0],cluster:true,
             clusterNodes:$scenario==='not-allowed'?[]:$nodes,
             maxRedirects:$scenario==='budget'?0:5,commandTimeout:1.0);
-        expect(fn()=> $executor->execute($script,['{key}:a'],[],true))
-            ->toThrow($scenario === 'wrong-slot' ? IndeterminateOperationException::class : BackendFailureException::class);
+        expect(fn()=> executeFixtureScript($executor, $script,['{key}:a'],[],true))
+            ->toThrow($scenario === 'wrong-slot' ? RedisIndeterminateException::class : RedisNotExecutedException::class);
     });
 })->with(['not-allowed','wrong-slot','budget']);
 
@@ -682,7 +685,7 @@ test('lost acknowledgement of a real atomic batch or reset is not replayed', fun
     if ($endpoint===false || $endpoint==='' || getenv('REDIS_ATOMIC')!=='1') {
         test()->markTestSkipped('Requires real Redis 8.4+.');
     }
-    $space=new \Componenta\RateLimiter\Redis\RedisKeyspace('lost-batch:' . bin2hex(random_bytes(8)),'batch');
+    $space=new \Componenta\Redis\RedisKeyspace('lost-batch:' . bin2hex(random_bytes(8)),'batch');
     $backend=new \Componenta\RateLimiter\Redis\RedisAtomicBackend(new RedisSocketExecutor($endpoint),$space);
     $a=\Componenta\RateLimiter\RateLimitCharge::from('api','a',new \Componenta\RateLimiter\Policy\FixedWindowPolicy(3,60000));
     $b=\Componenta\RateLimiter\RateLimitCharge::from('api','b',new \Componenta\RateLimiter\Policy\FixedWindowPolicy(5,60000));
@@ -692,7 +695,7 @@ test('lost acknowledgement of a real atomic batch or reset is not replayed', fun
     try {
         fakeRedis(static function($connection,$listener)use($endpoint,$operation):void {
             $command=readCommand($connection);
-            $primary=new \Componenta\RateLimiter\Redis\Internal\RespConnection('tcp://' . $endpoint,1.0,1.0);
+            $primary=new \Componenta\Redis\Transport\Internal\RespConnection('tcp://' . $endpoint,1.0,1.0);
             $reply=$primary->request($command);
             if (!is_array($reply) || $reply[0]!=='ok' || ($operation==='batch' && $reply[1]!=='1')) {
                 throw new RuntimeException('Expected actual committed mutation.');
@@ -732,7 +735,7 @@ test('incomplete response must respect the command deadline and close the connec
             throw new RuntimeException('Client sent another command on a timed-out stream.');
         }
     },static function(RedisSocketExecutor $executor):void {
-        expect(fn()=> $executor->execute('return {}',['key'],[],true))->toThrow(IndeterminateOperationException::class);
+        expect(fn()=> executeFixtureScript($executor, 'return {}',['key'],[],true))->toThrow(RedisIndeterminateException::class);
     },0.15);
 });
 
@@ -771,8 +774,8 @@ test('continuous reply progress cannot renew the absolute command deadline', fun
         fwrite($connection, "\r\n");
         throw new RuntimeException('Client allowed the full slow reply to arrive.');
     }, static function (RedisSocketExecutor $executor) use ($mutating): void {
-        expect(fn () => $executor->execute('return {}', ['key'], [], $mutating))
-            ->toThrow($mutating ? IndeterminateOperationException::class : BackendFailureException::class);
+        expect(fn () => executeFixtureScript($executor, 'return {}', ['key'], [], $mutating))
+            ->toThrow($mutating ? RedisIndeterminateException::class : RedisReadFailedException::class);
     }, 0.15);
 })->with([true, false]);
 
@@ -798,17 +801,17 @@ test('cluster bootstrap failure is not replayed and the next operation uses the 
         fclose($seed);
     }, static function ($nodes) use ($script): void {
         $executor = new RedisSocketExecutor($nodes[0], cluster: true, clusterNodes: $nodes);
-        expect(fn () => $executor->execute($script, ['{key}:a'], [], true))->toThrow(BackendFailureException::class);
-        expect($executor->execute($script, ['{key}:a'], [], true))->toBe(['ok']);
+        expect(fn () => executeFixtureScript($executor, $script, ['{key}:a'], [], true))->toThrow(RedisNotExecutedException::class);
+        expect(executeFixtureScript($executor, $script, ['{key}:a'], [], true))->toBe(['ok']);
         $executor->close();
-        expect($executor->execute($script, ['{key}:a'], [], true))->toBe(['ok']);
+        expect(executeFixtureScript($executor, $script, ['{key}:a'], [], true))->toBe(['ok']);
     });
 });
 
 test('failed ASKING never submits the mutating script to the temporary owner', function (): void {
     $script = 'return {"ok"}';
     $command = ['EVALSHA', sha1($script), '1', '{key}:a'];
-    $slot = \Componenta\RateLimiter\Redis\Internal\ClusterSlot::of('{key}:a');
+    $slot = \Componenta\Redis\RedisHashSlot::of('{key}:a');
     fakeRedisPair(static function ($listeners, $nodes) use ($command, $slot): void {
         $seed = acceptClusterPeer($listeners[0]);
         requireRedisCommand($seed, $command);
@@ -825,7 +828,7 @@ test('failed ASKING never submits the mutating script to the temporary owner', f
         fclose($seed);
     }, static function ($nodes) use ($script): void {
         $executor = new RedisSocketExecutor($nodes[0], cluster: true, clusterNodes: $nodes);
-        expect(fn () => $executor->execute($script, ['{key}:a'], [], true))->toThrow(BackendFailureException::class);
+        expect(fn () => executeFixtureScript($executor, $script, ['{key}:a'], [], true))->toThrow(RedisNotExecutedException::class);
     });
 });
 
@@ -838,7 +841,7 @@ test('IPv6 MOVED and ASK normalize literal addresses without changing temporary 
     fclose($probe);
     $script = 'return {"ok"}';
     $command = ['EVALSHA', sha1($script), '1', '{ipv6}:a'];
-    $slot = \Componenta\RateLimiter\Redis\Internal\ClusterSlot::of('{ipv6}:a');
+    $slot = \Componenta\Redis\RedisHashSlot::of('{ipv6}:a');
     fakeRedisPair(static function ($listeners, $nodes) use ($command, $redirect, $address, $slot): void {
         $seed = acceptClusterPeer($listeners[0]);
         requireRedisCommand($seed, $command);
@@ -867,8 +870,8 @@ test('IPv6 MOVED and ASK normalize literal addresses without changing temporary 
         $port = substr($nodes[1], strrpos($nodes[1], ':') + 1);
         $executor = new RedisSocketExecutor($nodes[0], cluster: true,
             clusterNodes: ['[0:0:0:0:0:0:0:1]:' . $port]);
-        expect($executor->execute($script, ['{ipv6}:a'], [], true))->toBe(['ok']);
-        expect($executor->execute($script, ['{ipv6}:a'], [], true))->toBe(['ok']);
+        expect(executeFixtureScript($executor, $script, ['{ipv6}:a'], [], true))->toBe(['ok']);
+        expect(executeFixtureScript($executor, $script, ['{ipv6}:a'], [], true))->toBe(['ok']);
     }, '[::1]');
 })->with([
     ['MOVED', 'raw'],
@@ -885,7 +888,7 @@ test('normalizing an IPv6 redirect does not expand the configured allowlist', fu
     fclose($probe);
     $script = 'return {"ok"}';
     $command = ['EVALSHA', sha1($script), '1', '{ipv6}:a'];
-    $slot = \Componenta\RateLimiter\Redis\Internal\ClusterSlot::of('{ipv6}:a');
+    $slot = \Componenta\Redis\RedisHashSlot::of('{ipv6}:a');
     fakeRedisPair(static function ($listeners, $nodes) use ($command, $slot): void {
         $seed = acceptClusterPeer($listeners[0]);
         requireRedisCommand($seed, $command);
@@ -899,7 +902,7 @@ test('normalizing an IPv6 redirect does not expand the configured allowlist', fu
         fclose($seed);
     }, static function ($nodes) use ($script): void {
         $executor = new RedisSocketExecutor($nodes[0], cluster: true);
-        expect(fn () => $executor->execute($script, ['{ipv6}:a'], [], true))->toThrow(BackendFailureException::class);
+        expect(fn () => executeFixtureScript($executor, $script, ['{ipv6}:a'], [], true))->toThrow(RedisNotExecutedException::class);
     }, '[::1]');
 });
 
@@ -921,8 +924,8 @@ test('password-only authentication sends one exact binary-safe AUTH before submi
         }
         fwrite($connection, "*1\r\n$2\r\nok\r\n");
     }, static function (RedisSocketExecutor $executor) use ($script): void {
-        expect($executor->execute($script, ['key'], [], true))->toBe(['ok']);
-        expect($executor->execute($script, ['key'], [], true))->toBe(['ok']);
+        expect(executeFixtureScript($executor, $script, ['key'], [], true))->toBe(['ok']);
+        expect(executeFixtureScript($executor, $script, ['key'], [], true))->toBe(['ok']);
     }, options: ['password' => $password]);
 });
 
@@ -938,8 +941,8 @@ test('failed password-only authentication cannot submit any mutation', function 
             throw new RuntimeException('Rejected AUTH did not close the connection.');
         }
     }, static function (RedisSocketExecutor $executor): void {
-        expect(fn () => $executor->execute('return {}', ['key'], [], true))
-            ->toThrow(BackendFailureException::class);
+        expect(fn () => executeFixtureScript($executor, 'return {}', ['key'], [], true))
+            ->toThrow(RedisNotExecutedException::class);
     }, options: ['password' => $password]);
 });
 
@@ -955,8 +958,8 @@ test('malformed error lines cannot certify rejection or cause automatic replay',
             throw new RuntimeException('Malformed reply did not close the connection without another command.');
         }
     }, static function (RedisSocketExecutor $executor) use ($mutating): void {
-        expect(fn () => $executor->execute('return {"ok"}', ['key'], [], $mutating))
-            ->toThrow($mutating ? IndeterminateOperationException::class : BackendFailureException::class);
+        expect(fn () => executeFixtureScript($executor, 'return {"ok"}', ['key'], [], $mutating))
+            ->toThrow($mutating ? RedisIndeterminateException::class : RedisReadFailedException::class);
     });
 })->with([
     ["-NOSCRIPT invalid\nerror\r\n", true],
@@ -977,8 +980,8 @@ test('RESP bulk strings remain binary safe when control lines reject embedded CR
         readCommand($connection);
         fwrite($connection, "*1\r\n+ok\r\n");
     }, static function (RedisSocketExecutor $executor) use ($payload): void {
-        expect($executor->execute('return {}', ['key'], [], false))->toBe([$payload]);
-        expect($executor->execute('return {}', ['key'], [], false))->toBe(['ok']);
+        expect(executeFixtureScript($executor, 'return {}', ['key'], [], false))->toBe([$payload]);
+        expect(executeFixtureScript($executor, 'return {}', ['key'], [], false))->toBe(['ok']);
     });
 });
 
@@ -987,7 +990,7 @@ test('a malformed NOSCRIPT acknowledgement after an actual Redis debit is not re
     if ($endpoint === false || $endpoint === '') {
         test()->markTestSkipped('Requires real Redis.');
     }
-    $space = new \Componenta\RateLimiter\Redis\RedisKeyspace('malformed-ack:' . bin2hex(random_bytes(12)));
+    $space = new \Componenta\Redis\RedisKeyspace('malformed-ack:' . bin2hex(random_bytes(12)));
     $backend = new \Componenta\RateLimiter\Redis\RedisBackend(new RedisSocketExecutor($endpoint), $space);
     $key = \Componenta\RateLimiter\BucketKey::from('api', 'malformed-ack');
     $policy = new \Componenta\RateLimiter\Policy\FixedWindowPolicy(3, 60000);
@@ -996,7 +999,7 @@ test('a malformed NOSCRIPT acknowledgement after an actual Redis debit is not re
     try {
         fakeRedis(static function ($connection, $listener) use ($endpoint): void {
             $command = readCommand($connection);
-            $primary = new \Componenta\RateLimiter\Redis\Internal\RespConnection('tcp://' . $endpoint, 1.0, 1.0);
+            $primary = new \Componenta\Redis\Transport\Internal\RespConnection('tcp://' . $endpoint, 1.0, 1.0);
             if ($primary->request($command) !== ['ok', '1', '0', '2', '60000']) {
                 throw new RuntimeException('Expected an actual committed Redis debit.');
             }
@@ -1060,12 +1063,12 @@ test('RESP cursor preserves all fields across packet boundaries and rejects trai
     }, static function (RedisSocketExecutor $executor) use ($values, $trailing): void {
         $script = 'return {}';
         if ($trailing) {
-            expect(fn () => $executor->execute($script, ['key'], [], true))
-                ->toThrow(IndeterminateOperationException::class);
+            expect(fn () => executeFixtureScript($executor, $script, ['key'], [], true))
+                ->toThrow(RedisIndeterminateException::class);
             return;
         }
-        expect($executor->execute($script, ['key'], [], true))->toBe($values);
-        expect($executor->execute($script, ['key'], [], true))->toBe(['ok']);
+        expect(executeFixtureScript($executor, $script, ['key'], [], true))->toBe($values);
+        expect(executeFixtureScript($executor, $script, ['key'], [], true))->toBe(['ok']);
     });
 })->with([false, true]);
 
@@ -1078,10 +1081,10 @@ test('transport accepts exact key and argument count bounds without changing bin
         requireRedisCommand($connection, ['EVALSHA', sha1($script), '128', ...$keys, ...$args]);
         fwrite($connection, "*1\r\n$2\r\nok\r\n");
     }, static function (RedisSocketExecutor $executor) use ($script, $keys, $args): void {
-        expect(fn () => $executor->execute($script, [...$keys, 'extra'], $args, true))
+        expect(fn () => executeFixtureScript($executor, $script, [...$keys, 'extra'], $args, true))
             ->toThrow(InvalidArgumentException::class);
-        expect(fn () => $executor->execute($script, $keys, [...$args, 'extra'], true))
+        expect(fn () => executeFixtureScript($executor, $script, $keys, [...$args, 'extra'], true))
             ->toThrow(InvalidArgumentException::class);
-        expect($executor->execute($script, $keys, $args, true))->toBe(['ok']);
+        expect(executeFixtureScript($executor, $script, $keys, $args, true))->toBe(['ok']);
     });
 });

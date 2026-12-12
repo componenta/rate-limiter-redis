@@ -5,9 +5,10 @@ declare(strict_types=1);
 use Componenta\RateLimiter\BucketKey;
 use Componenta\RateLimiter\Exception\BackendFailureException;
 use Componenta\RateLimiter\Policy\FixedWindowPolicy;
-use Componenta\RateLimiter\Redis\{RedisBackend,RedisKeyspace};
-use Componenta\RateLimiter\Redis\Internal\RespConnection;
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+use Componenta\RateLimiter\Redis\RedisBackend;
+use Componenta\Redis\RedisKeyspace;
+use Componenta\Redis\Transport\Internal\RespConnection;
+use Componenta\Redis\Transport\RedisSocketExecutor;
 
 test('read-only replica refuses every quota operation and promotion preserves replicated debits', function (): void {
     $configured=getenv('REDIS_REPLICATION_NODES');
@@ -21,7 +22,7 @@ test('read-only replica refuses every quota operation and promotion preserves re
     $leader=new RedisBackend(new RedisSocketExecutor($primaryNode),$space);
     $follower=new RedisBackend(new RedisSocketExecutor($replicaNode),$space);
     $key=BucketKey::from('replica','subject');
-    $redisKey=$space->key($key);
+    $redisKey=$space->key($key->digest);
     $policy=new FixedWindowPolicy(3,60000);
     expect($leader->consume($key,$policy,2)->accepted)->toBeTrue();
     $state=$primary->request(['GET',$redisKey]);
@@ -72,7 +73,7 @@ test('a debit acknowledged by an isolated primary can be lost when a stale repli
     $follower=new RedisBackend(new RedisSocketExecutor($oldReplica),$space);
     expect($leader->consume($key,$policy,2)->accepted)->toBeTrue();
     expect($leader->inspect($key,$policy)->remaining)->toBe(0);
-    expect($replica->request(['GET',$space->key($key)]))->toBeNull();
+    expect($replica->request(['GET',$space->key($key->digest)]))->toBeNull();
     // Fence the old primary by demoting it, then promote the stale replica.
     // This is a deterministic model of lost replication, not automatic
     // Sentinel/Cluster failover or a guarantee against split-brain.

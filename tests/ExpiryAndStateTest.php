@@ -2,11 +2,14 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/Support/ScriptFixture.php';
+
 use Componenta\RateLimiter\BucketKey;
 use Componenta\RateLimiter\Exception\{BackendCapacityException, InvalidStoredStateException};
 use Componenta\RateLimiter\Policy\FixedWindowPolicy;
-use Componenta\RateLimiter\Redis\{RedisBackend, RedisKeyspace};
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+use Componenta\RateLimiter\Redis\RedisBackend;
+use Componenta\Redis\RedisKeyspace;
+use Componenta\Redis\Transport\RedisSocketExecutor;
 
 test('inspection and denial never create state or prolong a physical deadline', function (): void {
     $endpoint = getenv('REDIS_ENDPOINT');
@@ -17,10 +20,10 @@ test('inspection and denial never create state or prolong a physical deadline', 
     $space = new RedisKeyspace('expiry:' . bin2hex(random_bytes(8)));
     $backend = new RedisBackend($executor,$space);
     $key=BucketKey::from('api','ttl');
-    $redisKey=$space->key($key);
+    $redisKey=$space->key($key->digest);
     $policy=new FixedWindowPolicy(1,500);
-    $exists=fn () => $executor->execute('return {tostring(redis.call("EXISTS",KEYS[1]))}',[$redisKey],[],false)[0];
-    $expiry=fn () => $executor->execute('return {string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}',[$redisKey],[],false)[0];
+    $exists=fn () => executeFixtureScript($executor, 'return {tostring(redis.call("EXISTS",KEYS[1]))}',[$redisKey],[],false)[0];
+    $expiry=fn () => executeFixtureScript($executor, 'return {string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}',[$redisKey],[],false)[0];
     try {
         expect($backend->inspect($key,$policy)->remaining)->toBe(1);
         expect($exists())->toBe('0');
@@ -37,7 +40,7 @@ test('inspection and denial never create state or prolong a physical deadline', 
         expect($backend->inspect($key,new FixedWindowPolicy(2,500))->remaining)->toBe(2);
         expect($exists())->toBe('0');
     } finally {
-        $executor->execute('redis.call("DEL",KEYS[1]); return {"ok"}',[$redisKey],[],true);
+        executeFixtureScript($executor, 'redis.call("DEL",KEYS[1]); return {"ok"}',[$redisKey],[],true);
     }
 });
 
@@ -50,20 +53,20 @@ test('wrong type malformed state and missing expiry are rejected without resetti
     $space=new RedisKeyspace('corrupt:' . bin2hex(random_bytes(8)));
     $backend=new RedisBackend($executor,$space);
     $key=BucketKey::from('api','state');
-    $redisKey=$space->key($key);
+    $redisKey=$space->key($key->digest);
     $policy=new FixedWindowPolicy(3,60000);
-    $cleanup=fn () => $executor->execute('redis.call("DEL",KEYS[1]); return {"ok"}',[$redisKey],[],true);
+    $cleanup=fn () => executeFixtureScript($executor, 'redis.call("DEL",KEYS[1]); return {"ok"}',[$redisKey],[],true);
     try {
-        $executor->execute('redis.call("LPUSH",KEYS[1],"bad"); return {"ok"}',[$redisKey],[],true);
+        executeFixtureScript($executor, 'redis.call("LPUSH",KEYS[1],"bad"); return {"ok"}',[$redisKey],[],true);
         expect(fn () => $backend->consume($key,$policy,1))->toThrow(InvalidStoredStateException::class);
         expect(fn () => $backend->reset($key,$policy))->toThrow(InvalidStoredStateException::class);
         $cleanup();
-        $executor->execute('redis.call("SET",KEYS[1],"broken","PX","60000"); return {"ok"}',[$redisKey],[],true);
+        executeFixtureScript($executor, 'redis.call("SET",KEYS[1],"broken","PX","60000"); return {"ok"}',[$redisKey],[],true);
         expect(fn () => $backend->inspect($key,$policy))->toThrow(InvalidStoredStateException::class);
         expect(fn () => $backend->consume($key,$policy,1))->toThrow(InvalidStoredStateException::class);
         $cleanup();
         expect($backend->consume($key,$policy,1)->accepted)->toBeTrue();
-        $executor->execute('redis.call("PERSIST",KEYS[1]); return {"ok"}',[$redisKey],[],true);
+        executeFixtureScript($executor, 'redis.call("PERSIST",KEYS[1]); return {"ok"}',[$redisKey],[],true);
         expect(fn () => $backend->inspect($key,$policy))->toThrow(InvalidStoredStateException::class);
         expect(fn () => $backend->reset($key,$policy))->toThrow(InvalidStoredStateException::class);
     } finally {
@@ -88,18 +91,18 @@ test('decoder rejects malformed headers and policy payloads without changing sto
         new \Componenta\RateLimiter\Policy\GcraPolicy(4, 1, 60000),
     ];
     $set = static function (string $key, string $raw, string $ttl) use ($executor): void {
-        $result = $executor->execute('redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}', [$key], [$raw, $ttl], true);
+        $result = executeFixtureScript($executor, 'redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}', [$key], [$raw, $ttl], true);
         expect($result)->toBe(['ok']);
     };
-    $state = static fn (string $key): array => $executor->execute(
+    $state = static fn (string $key): array => executeFixtureScript($executor, 
         'return {redis.sha1hex(redis.call("GET",KEYS[1])),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}', [$key], [], false,
     );
     foreach ($policies as $index => $policy) {
         $bucket = BucketKey::from('codec', (string) $index);
-        $redisKey = $space->key($bucket);
+        $redisKey = $space->key($bucket->digest);
         try {
             expect($backend->consume($bucket, $policy, 2)->accepted)->toBeTrue();
-            [$raw, $ttl] = $executor->execute(
+            [$raw, $ttl] = executeFixtureScript($executor, 
                 'return {redis.call("GET",KEYS[1]),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}',
                 [$redisKey], [], false,
             );
@@ -194,7 +197,7 @@ test('decoder rejects malformed headers and policy payloads without changing sto
             $set($redisKey, $raw, $ttl);
             expect($backend->inspect($bucket, $policy)->remaining)->toBe(2);
         } finally {
-            $executor->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
+            executeFixtureScript($executor, 'return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
         }
     }
 });
@@ -211,14 +214,14 @@ test('oversized and binary-corrupt Redis records cannot be treated as unused quo
     $backend = new RedisBackend($executor, $space, $options);
     $policy = new \Componenta\RateLimiter\Policy\SlidingWindowLogPolicy(4, 60000);
     $key = BucketKey::from('codec-large', 'a');
-    $redisKey = $space->key($key);
-    $state = static fn (): array => $executor->execute(
+    $redisKey = $space->key($key->digest);
+    $state = static fn (): array => executeFixtureScript($executor, 
         'return {redis.sha1hex(redis.call("GET",KEYS[1])),tostring(redis.call("STRLEN",KEYS[1])),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}',
         [$redisKey], [], false,
     );
     try {
         expect($backend->consume($key, $policy, 2)->accepted)->toBeTrue();
-        [$valid, $ttl] = $executor->execute(
+        [$valid, $ttl] = executeFixtureScript($executor, 
             'return {redis.call("GET",KEYS[1]),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}',
             [$redisKey], [], false,
         );
@@ -236,17 +239,17 @@ test('oversized and binary-corrupt Redis records cannot be treated as unused quo
             ['ARGV[1] .. "|" .. string.rep("|",60000)', [$valid], InvalidStoredStateException::class],
         ] as [$expression, $arguments, $exception]) {
             $script = 'local raw=' . $expression . '; redis.call("SET",KEYS[1],raw,"PX","60000"); return {"ok"}';
-            expect($executor->execute($script, [$redisKey], $arguments, true))->toBe(['ok']);
+            expect(executeFixtureScript($executor, $script, [$redisKey], $arguments, true))->toBe(['ok']);
             $before = $state();
             expect(fn () => $backend->inspect($key, $policy))->toThrow($exception);
             expect(fn () => $backend->consume($key, $policy, 1))->toThrow($exception);
             expect(fn () => $backend->reset($key, $policy))->toThrow($exception);
             expect($state())->toBe($before);
         }
-        $executor->execute('redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}', [$redisKey], [$valid, $ttl], true);
+        executeFixtureScript($executor, 'redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}', [$redisKey], [$valid, $ttl], true);
         expect($backend->inspect($key, $policy)->remaining)->toBe(2);
     } finally {
-        $executor->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
+        executeFixtureScript($executor, 'return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
     }
 });
 
@@ -261,8 +264,8 @@ test('fixed window records must account for both the first and later accepted ev
     $backend = new RedisBackend($executor,$space);
     $policy = new FixedWindowPolicy(4,60000);
     $key = BucketKey::from('invariants','fixed');
-    $redisKey = $space->key($key);
-    $state = static fn (): array => $executor->execute(
+    $redisKey = $space->key($key->digest);
+    $state = static fn (): array => executeFixtureScript($executor, 
         'return {redis.call("GET",KEYS[1]),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}',[$redisKey],[],false,
     );
     try {
@@ -275,7 +278,7 @@ test('fixed window records must account for both the first and later accepted ev
         $fields[8] = (string) ((int) $fields[6] - 1);
         $fields[7] = (string) ((int) $fields[8] + $policy->windowMilliseconds);
         $corrupt = implode('|',$fields);
-        $executor->execute('redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',[$redisKey],[$corrupt,$ttl],true);
+        executeFixtureScript($executor, 'redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',[$redisKey],[$corrupt,$ttl],true);
         expect(fn () => $backend->inspect($key,$policy))->toThrow(InvalidStoredStateException::class);
         expect(fn () => $backend->consume($key,$policy,1))->toThrow(InvalidStoredStateException::class);
         expect(fn () => $backend->reset($key,$policy))->toThrow(InvalidStoredStateException::class);
@@ -284,10 +287,10 @@ test('fixed window records must account for both the first and later accepted ev
         // The same layout with two accepted units is structurally possible.
         $fields[9] = '2';
         $valid = implode('|',$fields);
-        $executor->execute('redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',[$redisKey],[$valid,$ttl],true);
+        executeFixtureScript($executor, 'redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',[$redisKey],[$valid,$ttl],true);
         expect($backend->inspect($key,$policy)->remaining)->toBe(2);
     } finally {
-        $executor->execute('return {tostring(redis.call("DEL",KEYS[1]))}',[$redisKey],[],true);
+        executeFixtureScript($executor, 'return {tostring(redis.call("DEL",KEYS[1]))}',[$redisKey],[],true);
     }
 });
 
@@ -303,8 +306,8 @@ test('continuous persisted debts must represent an accepted integer debit and co
     $space = new RedisKeyspace('debt-invariant:' . bin2hex(random_bytes(12)));
     $backend = new RedisBackend(new ControlledRedisClock($executor,$clock),$space);
     $key = BucketKey::from('invariants','continuous');
-    $redisKey = $space->key($key);
-    $state = static fn (): array => $executor->execute(
+    $redisKey = $space->key($key->digest);
+    $state = static fn (): array => executeFixtureScript($executor, 
         'return {redis.call("GET",KEYS[1]),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}',[$redisKey],[],false,
     );
     $policy = static fn (int $rate) => $gcra
@@ -327,13 +330,13 @@ test('continuous persisted debts must represent an accepted integer debit and co
                 $invalid[8] = (string) $debt;
                 $invalid[7] = (string) ($clock->ms + intdiv($debt,$rate) + (int) ($debt%$rate !== 0));
                 $corrupt = implode('|',$invalid);
-                $executor->execute('redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',[$redisKey],[$corrupt,$ttl],true);
+                executeFixtureScript($executor, 'redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',[$redisKey],[$corrupt,$ttl],true);
                 expect(fn () => $backend->inspect($key,$p))->toThrow(InvalidStoredStateException::class);
                 expect(fn () => $backend->consume($key,$p,1))->toThrow(InvalidStoredStateException::class);
                 expect(fn () => $backend->reset($key,$p))->toThrow(InvalidStoredStateException::class);
                 expect($state())->toBe([$corrupt,$ttl]);
             }
-            $executor->execute('redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',[$redisKey],[$raw,$ttl],true);
+            executeFixtureScript($executor, 'redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',[$redisKey],[$raw,$ttl],true);
             expect($backend->inspect($key,$p)->remaining)->toBe(2);
             ++$clock->ms;
             // Rate 6 produces a nonintegral but valid persisted debt of
@@ -344,7 +347,7 @@ test('continuous persisted debts must represent an accepted integer debit and co
             $backend->reset($key,$p);
         }
     } finally {
-        $executor->execute('return {tostring(redis.call("DEL",KEYS[1]))}',[$redisKey],[],true);
+        executeFixtureScript($executor, 'return {tostring(redis.call("DEL",KEYS[1]))}',[$redisKey],[],true);
     }
 })->with([false,true]);
 
@@ -361,12 +364,12 @@ test('continuous stored debt validation agrees with a reachable post-debit state
     $space = new RedisKeyspace('reachable-debt:' . bin2hex(random_bytes(12)));
     $backend = new RedisBackend(new ControlledRedisClock($executor, $clock), $space);
     $key = BucketKey::from('invariants', 'reachable-debt');
-    $redisKey = $space->key($key);
-    $state = static fn (): array => $executor->execute(
+    $redisKey = $space->key($key->digest);
+    $state = static fn (): array => executeFixtureScript($executor, 
         'return {redis.call("GET",KEYS[1]),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}', [$redisKey], [], false,
     );
     $set = static function (string $raw, string $ttl) use ($executor, $redisKey): void {
-        expect($executor->execute(
+        expect(executeFixtureScript($executor, 
             'redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}', [$redisKey], [$raw, $ttl], true,
         ))->toBe(['ok']);
     };
@@ -428,7 +431,7 @@ test('continuous stored debt validation agrees with a reachable post-debit state
             $backend->reset($key, $policy);
         }
     } finally {
-        $executor->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
+        executeFixtureScript($executor, 'return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
     }
 })->with([false, true]);
 
@@ -444,13 +447,13 @@ test('high-rate continuous debt residues remain exact near the scaled integer ce
     $space = new RedisKeyspace('large-debt-residue:' . bin2hex(random_bytes(12)));
     $backend = new RedisBackend(new ControlledRedisClock($executor, $clock), $space);
     $key = BucketKey::from('invariants', 'large-debt-residue');
-    $redisKey = $space->key($key);
+    $redisKey = $space->key($key->digest);
     $period = 2000000000000000;
     $rate = 3000000000000001;
     $policy = $gcra
         ? new \Componenta\RateLimiter\Policy\GcraPolicy(2, $rate, $period)
         : new \Componenta\RateLimiter\Policy\TokenBucketPolicy(2, $rate, $period);
-    $state = static fn (): array => $executor->execute(
+    $state = static fn (): array => executeFixtureScript($executor, 
         'return {redis.call("GET",KEYS[1]),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}', [$redisKey], [], false,
     );
 
@@ -467,19 +470,19 @@ test('high-rate continuous debt residues remain exact near the scaled integer ce
         // fingerprint, but neither residue can occur after an integer debit.
         foreach ([$debt - 1, $debt + 1] as $corruptDebt) {
             $invalid = implode('|', array_replace($fields, [8 => (string) $corruptDebt]));
-            $executor->execute('redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',
+            executeFixtureScript($executor, 'redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',
                 [$redisKey], [$invalid, $ttl], true);
             expect(fn () => $backend->inspect($key, $policy))->toThrow(InvalidStoredStateException::class);
             expect(fn () => $backend->consume($key, $policy, 1))->toThrow(InvalidStoredStateException::class);
             expect(fn () => $backend->reset($key, $policy))->toThrow(InvalidStoredStateException::class);
             expect($state())->toBe([$invalid, $ttl]);
         }
-        $executor->execute('redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',
+        executeFixtureScript($executor, 'redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',
             [$redisKey], [$raw, $ttl], true);
         ++$clock->ms;
         expect($backend->inspect($key, $policy)->remaining)->toBe(2);
     } finally {
-        $executor->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
+        executeFixtureScript($executor, 'return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
     }
 })->with([false, true]);
 
@@ -504,12 +507,12 @@ test('a sliding counter cannot have previous-window usage before its first bound
         new \Componenta\RateLimiter\Redis\RedisBackendOptions(maxRecoveryHorizonMilliseconds: 2 * $window),
     );
     $key = BucketKey::from('invariants', 'first-counter-window');
-    $redisKey = $space->key($key);
-    $state = static fn (): array => $executor->execute(
+    $redisKey = $space->key($key->digest);
+    $state = static fn (): array => executeFixtureScript($executor, 
         'return {redis.call("GET",KEYS[1]),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}', [$redisKey], [], false,
     );
     $set = static function (string $raw, string $ttl) use ($executor, $redisKey): void {
-        expect($executor->execute(
+        expect(executeFixtureScript($executor, 
             'redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}', [$redisKey], [$raw, $ttl], true,
         ))->toBe(['ok']);
     };
@@ -538,7 +541,7 @@ test('a sliding counter cannot have previous-window usage before its first bound
         expect($secondTtl)->toBe((string) (3 * $window));
         expect($backend->inspect($key, $policy)->remaining)->toBe(2);
     } finally {
-        $executor->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
+        executeFixtureScript($executor, 'return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
     }
 });
 
@@ -555,12 +558,12 @@ test('retained v1 policy identity and parameters must agree in both directions',
     $space = new RedisKeyspace('identity-invariant:' . bin2hex(random_bytes(12)));
     $backend = new \Componenta\RateLimiter\Redis\RedisAtomicBackend(new ControlledRedisClock($executor, $clock), $space);
     $key = BucketKey::from('invariants', 'identity');
-    $redisKey = $space->key($key);
-    $state = static fn (): array => $executor->execute(
+    $redisKey = $space->key($key->digest);
+    $state = static fn (): array => executeFixtureScript($executor, 
         'return {redis.call("GET",KEYS[1]),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}', [$redisKey], [], false,
     );
     $set = static function (string $raw, string $ttl) use ($executor, $redisKey): void {
-        expect($executor->execute(
+        expect(executeFixtureScript($executor, 
             'redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}', [$redisKey], [$raw, $ttl], true,
         ))->toBe(['ok']);
     };
@@ -573,7 +576,7 @@ test('retained v1 policy identity and parameters must agree in both directions',
         [new \Componenta\RateLimiter\Policy\GcraPolicy(4, 1, 1000), new \Componenta\RateLimiter\Policy\GcraPolicy(5, 1, 1000)],
     ];
     $other = \Componenta\RateLimiter\RateLimitCharge::from('invariants', 'identity-other', new FixedWindowPolicy(3, 60000));
-    $otherKey = $space->key($other->key);
+    $otherKey = $space->key($other->key->digest);
     try {
         expect($backend->consume($other->key, $other->policy, 1)->accepted)->toBeTrue();
         foreach ($policies as [$policy, $replacement]) {
@@ -616,6 +619,6 @@ test('retained v1 policy identity and parameters must agree in both directions',
             $backend->reset($key, $replacement);
         }
     } finally {
-        $executor->execute('return {tostring(redis.call("DEL",unpack(KEYS)))}', [$redisKey, $otherKey], [], true);
+        executeFixtureScript($executor, 'return {tostring(redis.call("DEL",unpack(KEYS)))}', [$redisKey, $otherKey], [], true);
     }
 });

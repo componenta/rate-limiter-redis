@@ -3,12 +3,13 @@
 declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/../tests/Support/ScriptFixture.php';
 require_once __DIR__ . '/../tests/Support/ControlledRedisClock.php';
 
 use Componenta\RateLimiter\BucketKey;
 use Componenta\RateLimiter\Policy\SlidingWindowLogPolicy;
-use Componenta\RateLimiter\Redis\RedisKeyspace;
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+use Componenta\Redis\RedisKeyspace;
+use Componenta\Redis\Transport\RedisSocketExecutor;
 use Componenta\RateLimiter\Tests\TestClock;
 
 // Compare two production scripts on the same Redis node with identical
@@ -40,18 +41,18 @@ $executor = new ControlledRedisClock($transport, $clock);
 $space = new RedisKeyspace('bench-compare:' . bin2hex(random_bytes(12)), 'log');
 $keys = [];
 foreach (array_keys($scripts) as $name) {
-    $keys[$name] = $space->key(BucketKey::from('comparison', $name));
+    $keys[$name] = $space->key(BucketKey::from('comparison', $name)->digest);
 }
 $allKeys = array_values($keys);
 $seed = static function (string $record, int $ttl) use ($transport, $allKeys): void {
-    if ($transport->execute(
+    if (executeFixtureScript($transport, 
         'for _,key in ipairs(KEYS) do redis.call("SET",key,ARGV[1],"PXAT",ARGV[2]) end return {"ok"}',
         $allKeys, [$record, (string) $ttl], true,
     ) !== ['ok']) {
         throw new RuntimeException('Cannot seed the paired comparison.');
     }
 };
-$capture = static fn (): array => $transport->execute(
+$capture = static fn (): array => executeFixtureScript($transport, 
     'local r={} for _,key in ipairs(KEYS) do local raw=redis.call("GET",key); r[#r+1]=raw and redis.sha1hex(raw) or "absent"; r[#r+1]=string.format("%.0f",redis.call("PEXPIRETIME",key)); end return r',
     $allKeys, [], false,
 );
@@ -162,7 +163,7 @@ try {
                 $order = $i % 2 === 0 ? ['baseline', 'current'] : ['current', 'baseline'];
                 foreach ($order as $name) {
                     $begin = hrtime(true);
-                    $result = $executor->execute($scripts[$name], [$keys[$name]], $args, !$inspect);
+                    $result = executeFixtureScript($executor, $scripts[$name], [$keys[$name]], $args, !$inspect);
                     $elapsed = (hrtime(true) - $begin) / 1000;
                     if ($result !== $expected) {
                         throw new RuntimeException("$name $limit $mode returned an incorrect result.");
@@ -187,6 +188,6 @@ try {
     printf("Verified %d paired responses and persisted states (including warmup); timing is not a production latency guarantee.\n",
         2 * count($modes) * ($samples + 5));
 } finally {
-    $transport->execute('return {tostring(redis.call("DEL",unpack(KEYS)))}', $allKeys, [], true);
+    executeFixtureScript($transport, 'return {tostring(redis.call("DEL",unpack(KEYS)))}', $allKeys, [], true);
     $transport->close();
 }

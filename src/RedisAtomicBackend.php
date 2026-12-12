@@ -7,6 +7,7 @@ namespace Componenta\RateLimiter\Redis;
 use Componenta\RateLimiter\{AtomicMultiBucketBackendInterface, BucketKey, CompositeRateLimitResult, RateLimitBackendInterface, RateLimitBatch, RateLimitCharge, RateLimitResult, RateLimitSnapshot};
 use Componenta\RateLimiter\Policy\{FixedWindowPolicy, GcraPolicy, SlidingWindowCounterPolicy, SlidingWindowLogPolicy, TokenBucketPolicy};
 use Componenta\RateLimiter\Redis\Internal\Engine;
+use Componenta\Redis\{RedisKeyspace, RedisScriptExecutorInterface};
 
 /** Multi-key writes require Redis 8.4+ and a single atomic consistency domain. */
 final class RedisAtomicBackend implements RateLimitBackendInterface, AtomicMultiBucketBackendInterface
@@ -15,7 +16,7 @@ final class RedisAtomicBackend implements RateLimitBackendInterface, AtomicMulti
 
     public function __construct(
         RedisScriptExecutorInterface $executor,
-        RedisKeyspace $keyspace = new RedisKeyspace(),
+        RedisKeyspace $keyspace = new RedisKeyspace('componenta:rl:v1'),
         RedisBackendOptions $options = new RedisBackendOptions(),
     ) {
         $this->engine = new Engine($executor, $keyspace, $options);

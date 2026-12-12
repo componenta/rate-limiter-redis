@@ -5,9 +5,10 @@ declare(strict_types=1);
 use Componenta\RateLimiter\{RateLimitBatch,RateLimitCharge};
 use Componenta\RateLimiter\Exception\BackendCapacityException;
 use Componenta\RateLimiter\Policy\FixedWindowPolicy;
-use Componenta\RateLimiter\Redis\{RedisAtomicBackend,RedisKeyspace};
-use Componenta\RateLimiter\Redis\Internal\RespConnection;
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+use Componenta\RateLimiter\Redis\RedisAtomicBackend;
+use Componenta\Redis\RedisKeyspace;
+use Componenta\Redis\Transport\Internal\RespConnection;
+use Componenta\Redis\Transport\RedisSocketExecutor;
 
 test('noeviction memory pressure rejects writes without modifying active quotas', function (): void {
     $endpoint=getenv('REDIS_ENDPOINT');
@@ -23,8 +24,8 @@ test('noeviction memory pressure rejects writes without modifying active quotas'
     $backend=new RedisAtomicBackend(new RedisSocketExecutor($endpoint),$space);
     $a=RateLimitCharge::from('pressure','a',new FixedWindowPolicy(3,60000));
     $b=RateLimitCharge::from('pressure','b',new FixedWindowPolicy(3,60000));
-    $keyA=$space->key($a->key);
-    $keyB=$space->key($b->key);
+    $keyA=$space->key($a->key->digest);
+    $keyB=$space->key($b->key->digest);
     try {
         expect($admin->request(['CONFIG','SET','maxmemory-policy','noeviction']))->toBe('OK');
         expect($backend->consume($a->key,$a->policy,1)->accepted)->toBeTrue();

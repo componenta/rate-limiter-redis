@@ -2,11 +2,14 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/Support/ScriptFixture.php';
+
 use Componenta\RateLimiter\Backend\InMemoryBackend;
 use Componenta\RateLimiter\{BucketKey, RateLimitBatch, RateLimitCharge};
 use Componenta\RateLimiter\Policy\{FixedWindowPolicy, GcraPolicy, SlidingWindowCounterPolicy, SlidingWindowLogPolicy, TokenBucketPolicy};
-use Componenta\RateLimiter\Redis\{RedisAtomicBackend, RedisBackend, RedisBackendOptions, RedisKeyspace, RedisScriptExecutorInterface};
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+use Componenta\RateLimiter\Redis\{RedisAtomicBackend, RedisBackend, RedisBackendOptions};
+use Componenta\Redis\{RedisKeyspace, RedisScriptExecutorInterface};
+use Componenta\Redis\Transport\RedisSocketExecutor;
 use Componenta\RateLimiter\Tests\{BackendConformance, TestClock};
 
 require_once __DIR__ . '/../vendor/componenta/rate-limiter/tests/BackendConformance.php';
@@ -224,12 +227,12 @@ final class MutatedLuaExecutor implements RedisScriptExecutorInterface
         private readonly string $replacement,
     ) {}
 
-    public function execute(string $script,array $keys,array $arguments,bool $mutating):array
+    public function executeScript(\Componenta\Redis\RedisScript $script, array $keys, array $arguments, \Componenta\Redis\RedisOperationEffect $effect): array
     {
-        if (substr_count($script,$this->needle)!==1) {
+        if (substr_count($script->source,$this->needle)!==1) {
             throw new LogicException('Mutation target must match exactly once.');
         }
-        return $this->inner->execute(str_replace($this->needle,$this->replacement,$script),$keys,$arguments,$mutating);
+        return $this->inner->executeScript(new \Componenta\Redis\RedisScript(str_replace($this->needle, $this->replacement, $script->source)), $keys, $arguments, $effect);
     }
 }
 
@@ -377,7 +380,7 @@ function luaMutationTrace(string $scenario,?array $mutation=null):array
         // A mutant may deliberately produce invalid state. Delete only the
         // exact isolated test keys, not through its mutated state decoder.
         foreach ($policies as [$bucket,$policy]) {
-            $transport->execute('return {tostring(redis.call("DEL",KEYS[1]))}',[$space->key($bucket)],[],true);
+            executeFixtureScript($transport, 'return {tostring(redis.call("DEL",KEYS[1]))}',[$space->key($bucket->digest)],[],true);
         }
     }
 }
@@ -477,12 +480,12 @@ test('authoritative time and deadline remain exact at the maximum supported inst
     $backend = new RedisBackend(new ControlledRedisClock($transport, $clock), $space);
     $key = BucketKey::from('boundary', 'time');
     $policy = new FixedWindowPolicy(3, 100);
-    $redisKey = $space->key($key);
+    $redisKey = $space->key($key->digest);
     try {
         $accepted = $backend->consume($key, $policy, 2);
         expect($accepted->accepted)->toBeTrue()
             ->and($accepted->snapshot->resetAfterMilliseconds)->toBe(100);
-        $ttl = fn () => $transport->execute('return {string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}', [$redisKey], [], false);
+        $ttl = fn () => executeFixtureScript($transport, 'return {string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}', [$redisKey], [], false);
         expect($ttl())->toBe([(string) $m]);
         $clock->ms++;
         expect(fn () => $backend->consume($key, $policy, 1))
@@ -497,7 +500,7 @@ test('authoritative time and deadline remain exact at the maximum supported inst
         expect($backend->inspect($key, $policy)->remaining)->toBe(1);
         expect($ttl())->toBe([(string) $m]);
     } finally {
-        $transport->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
+        executeFixtureScript($transport, 'return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
     }
 });
 
@@ -525,16 +528,16 @@ function logBudgetFixture(int $perLog, int $aggregate, ?array $mutation = null):
 /** Compare actual persisted bytes and physical deadlines, not just effective quota. */
 function logBudgetState(RedisSocketExecutor $transport, RedisKeyspace $space, array $charges): array
 {
-    return $transport->execute(
+    return executeFixtureScript($transport, 
         'local r={} for _,key in ipairs(KEYS) do local raw=redis.call("GET",key); r[#r+1]=raw and redis.sha1hex(raw) or "absent"; r[#r+1]=string.format("%.0f",redis.call("PEXPIRETIME",key)); end return r',
-        array_map(static fn (RateLimitCharge $charge): string => $space->key($charge->key), $charges), [], false,
+        array_map(static fn (RateLimitCharge $charge): string => $space->key($charge->key->digest), $charges), [], false,
     );
 }
 
 function cleanLogBudget(RedisSocketExecutor $transport, RedisKeyspace $space, array $charges): void
 {
-    $transport->execute('return {tostring(redis.call("DEL",unpack(KEYS)))}',
-        array_map(static fn (RateLimitCharge $charge): string => $space->key($charge->key), $charges), [], true);
+    executeFixtureScript($transport, 'return {tostring(redis.call("DEL",unpack(KEYS)))}',
+        array_map(static fn (RateLimitCharge $charge): string => $space->key($charge->key->digest), $charges), [], true);
 }
 
 test('corrupt continuous debt aborts an atomic batch even after an earlier denial', function (bool $gcra): void {
@@ -543,9 +546,9 @@ test('corrupt continuous debt aborts an atomic batch even after an earlier denia
     $policy = $gcra ? new GcraPolicy(3, 12, 5) : new TokenBucketPolicy(3, 12, 5);
     $continuous = RateLimitCharge::from('corrupt-batch', 'continuous', $policy);
     $charges = [$first, $continuous];
-    $redisKey = $space->key($continuous->key);
+    $redisKey = $space->key($continuous->key->digest);
     $set = static function (string $raw, string $ttl) use ($transport, $redisKey): void {
-        expect($transport->execute(
+        expect(executeFixtureScript($transport, 
             'redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}', [$redisKey], [$raw, $ttl], true,
         ))->toBe(['ok']);
     };
@@ -553,7 +556,7 @@ test('corrupt continuous debt aborts an atomic batch even after an earlier denia
     try {
         expect($backend->consume($first->key, $first->policy, 2)->accepted)->toBeTrue();
         expect($backend->consume($continuous->key, $policy, 3)->accepted)->toBeTrue();
-        [$original, $ttl] = $transport->execute(
+        [$original, $ttl] = executeFixtureScript($transport, 
             'return {redis.call("GET",KEYS[1]),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}', [$redisKey], [], false,
         );
         $fields = explode('|', $original);
@@ -604,9 +607,9 @@ test('targeted Lua mutants cannot preserve continuous debt decoder behavior', fu
     $backend = new RedisBackend($executor, $space);
     $mutant = new RedisBackend(new MutatedLuaExecutor($executor, $needle, $replacement), $space);
     $key = BucketKey::from('debt-mutant', 'bucket');
-    $redisKey = $space->key($key);
+    $redisKey = $space->key($key->digest);
     $policy = new TokenBucketPolicy(2, 7, 5);
-    $state = static fn (): array => $transport->execute(
+    $state = static fn (): array => executeFixtureScript($transport, 
         'return {redis.call("GET",KEYS[1]),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}', [$redisKey], [], false,
     );
     try {
@@ -631,7 +634,7 @@ test('targeted Lua mutants cannot preserve continuous debt decoder behavior', fu
                 7 => (string) ($clock->ms + 1),
                 8 => '7',
             ]));
-            expect($transport->execute(
+            expect(executeFixtureScript($transport, 
                 'redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}', [$redisKey], [$corrupt, $ttl], true,
             ))->toBe(['ok']);
             $before = $state();
@@ -644,7 +647,7 @@ test('targeted Lua mutants cannot preserve continuous debt decoder behavior', fu
         }
         expect($state())->toBe($before);
     } finally {
-        $transport->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
+        executeFixtureScript($transport, 'return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
     }
 })->with([
     ['if residual<p.q then', 'if false and residual<p.q then', false],
@@ -960,7 +963,7 @@ test('exhausted read budget never examines an invalid journal suffix or changes 
     $a = RateLimitCharge::from('log-budget', 'a', $policy);
     $b = RateLimitCharge::from('log-budget', 'b', $policy);
     $charges = [$a, $b];
-    $keyB = $space->key($b->key);
+    $keyB = $space->key($b->key->digest);
     try {
         foreach ($charges as $charge) {
             expect($backend->consume($charge->key, $policy, 1)->accepted)->toBeTrue();
@@ -969,7 +972,7 @@ test('exhausted read budget never examines an invalid journal suffix or changes 
         foreach ($charges as $charge) {
             expect($backend->consume($charge->key, $policy, 1)->accepted)->toBeTrue();
         }
-        $raw = $transport->execute('return {redis.call("GET",KEYS[1])}', [$keyB], [], false)[0];
+        $raw = executeFixtureScript($transport, 'return {redis.call("GET",KEYS[1])}', [$keyB], [], false)[0];
         $fields = explode('|', $raw);
         $corruptions = [
             implode('|', array_replace($fields, [11 => '0'])),
@@ -979,7 +982,7 @@ test('exhausted read budget never examines an invalid journal suffix or changes 
             implode('|', array_replace($fields, [11 => ''])),
         ];
         foreach ($corruptions as $invalid) {
-            expect($transport->execute(
+            expect(executeFixtureScript($transport, 
                 'redis.call("SET",KEYS[1],ARGV[1],"KEEPTTL"); return {"ok"}',
                 [$keyB], [$invalid], true,
             ))->toBe(['ok']);
@@ -1124,7 +1127,7 @@ test('historical record byte admission is independent of structural validity and
     $log = RateLimitCharge::from('historical-bytes','log',$old);
     $fixed = RateLimitCharge::from('historical-bytes','exhausted',new FixedWindowPolicy(1,60000));
     $charges = [$log,$fixed];
-    $key = $space->key($log->key);
+    $key = $space->key($log->key->digest);
     $capture = static fn (): array => logBudgetState($transport,$space,$charges);
     try {
         expect($writer->consume($fixed->key,$fixed->policy,1)->accepted)->toBeTrue();
@@ -1132,7 +1135,7 @@ test('historical record byte admission is independent of structural validity and
             ++$clock->ms;
             expect($writer->consume($log->key,$old,1)->accepted)->toBeTrue();
         }
-        $reply=$transport->execute('return {tostring(redis.call("STRLEN",KEYS[1]))}',[$key],[],false);
+        $reply=executeFixtureScript($transport, 'return {tostring(redis.call("STRLEN",KEYS[1]))}',[$key],[],false);
         $bytes=(int)$reply[0];
         expect($bytes)->toBeGreaterThan(512);
         $restricted = new RedisAtomicBackend($executor,$space,new RedisBackendOptions(
@@ -1224,8 +1227,8 @@ test('optimized exact-log transitions preserve canonical bytes and deadlines acr
     $backend = new RedisBackend($executor, $space);
     $policy = new SlidingWindowLogPolicy(100, 31);
     $key = BucketKey::from('log-wire', 'weighted');
-    $redisKey = $space->key($key);
-    $capture = static fn (): array => $transport->execute(
+    $redisKey = $space->key($key->digest);
+    $capture = static fn (): array => executeFixtureScript($transport, 
         'local raw=redis.call("GET",KEYS[1]); return {raw and redis.sha1hex(raw) or "absent",string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}',
         [$redisKey], [], false,
     );
@@ -1277,7 +1280,7 @@ test('optimized exact-log transitions preserve canonical bytes and deadlines acr
         $backend->reset($key, $policy);
         expect($capture())->toBe(['absent', '-2']);
     } finally {
-        $transport->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
+        executeFixtureScript($transport, 'return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
     }
 });
 
@@ -1372,7 +1375,7 @@ LUA;
     $window = 1024;
     $policy = new SlidingWindowLogPolicy($capacity, $window);
     $charge = RateLimitCharge::from('bounded-prefix', 'weighted', $policy);
-    $redisKey = $space->key($charge->key);
+    $redisKey = $space->key($charge->key->digest);
     $last = $clock->ms;
     $first = $last - count($weights) + 1;
     $fields = ['1', 'log', $policy->fingerprint, (string) $capacity, (string) $window, '0', (string) $last, (string) ($last + $window)];
@@ -1381,7 +1384,7 @@ LUA;
         $fields[] = (string) $weight;
     }
     $write = static function (array $fields) use ($transport, $redisKey, $last, $window): void {
-        expect($transport->execute('redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',
+        expect(executeFixtureScript($transport, 'redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',
             [$redisKey], [implode('|', $fields), (string) ($last + $window)], true))->toBe(['ok']);
     };
     try {
@@ -1406,7 +1409,7 @@ LUA;
                 }
                 $args = ['consume', '1024', '65536', '1048576', '86400000', '4096',
                     'log', $policy->fingerprint, (string) $capacity, (string) $window, '0', (string) $cost];
-                expect($executor->execute($probe, [$redisKey], $args, false))->toBe([
+                expect(executeFixtureScript($executor, $probe, [$redisKey], $args, false))->toBe([
                     'ok', '512', (string) count($live), (string) $count, (string) $sum, $reverse ? '1' : '0',
                 ]);
                 if ($cost > $remaining) {
@@ -1498,7 +1501,7 @@ LUA, $source);
             $expected = ['ok', '0', '199'];
             foreach ($ordered as $charge) {
                 $p = $charge->policy;
-                $keys[] = $space->key($charge->key);
+                $keys[] = $space->key($charge->key->digest);
                 $snapshot = $backend->inspect($charge->key, $p);
                 $expected[] = (string) $snapshot->remaining;
                 $expected[] = (string) $snapshot->resetAfterMilliseconds;
@@ -1511,15 +1514,15 @@ LUA, $source);
                 };
                 array_push($args, $algorithm, $p->fingerprint, (string) $p->capacity, (string) $period, (string) $rate, (string) $charge->cost);
             }
-            expect($executor->execute($probe, $keys, $args, true))->toBe($expected);
+            expect(executeFixtureScript($executor, $probe, $keys, $args, true))->toBe($expected);
             $result = $backend->consumeMany(new RateLimitBatch(...$ordered));
             expect([$result->accepted, $result->retryAfterMilliseconds])->toBe([false, 199]);
             expect(logBudgetState($transport, $space, $charges))->toBe($before);
         }
 
         // A corrupt late journal is still validated after an earlier denial.
-        $logKey = $space->key($charges[2]->key);
-        expect($transport->execute('local raw=redis.call("GET",KEYS[1]); redis.call("SET",KEYS[1],string.sub(raw,1,-2).."0","KEEPTTL"); return {"ok"}', [$logKey], [], true))->toBe(['ok']);
+        $logKey = $space->key($charges[2]->key->digest);
+        expect(executeFixtureScript($transport, 'local raw=redis.call("GET",KEYS[1]); redis.call("SET",KEYS[1],string.sub(raw,1,-2).."0","KEEPTTL"); return {"ok"}', [$logKey], [], true))->toBe(['ok']);
         $damaged = logBudgetState($transport, $space, $charges);
         expect(fn () => $backend->consumeMany(new RateLimitBatch(...$charges)))
             ->toThrow(\Componenta\RateLimiter\Exception\InvalidStoredStateException::class);
@@ -1545,8 +1548,8 @@ test('near-full exact log retries cover maximum decimal fields and threshold bou
     $window = 1024;
     $policy = new SlidingWindowLogPolicy($maximum, $window);
     $key = BucketKey::from('suffix', 'ceiling');
-    $redisKey = $space->key($key);
-    $capture = static fn (): array => $transport->execute(
+    $redisKey = $space->key($key->digest);
+    $capture = static fn (): array => executeFixtureScript($transport, 
         'local raw=redis.call("GET",KEYS[1]); return {redis.sha1hex(raw),string.format("%.0f",redis.call("PEXPIRETIME",KEYS[1]))}',
         [$redisKey], [], false,
     );
@@ -1565,7 +1568,7 @@ test('near-full exact log retries cover maximum decimal fields and threshold bou
             }
             $raw = implode('|', $fields);
             $ttl = (string) ($last + $window);
-            expect($transport->execute('redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',
+            expect(executeFixtureScript($transport, 'redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',
                 [$redisKey], [$raw, $ttl], true))->toBe(['ok']);
             $before = [sha1($raw), $ttl];
             foreach (array_unique([0, min(1, $count - 1), $count - 1]) as $expired) {
@@ -1604,7 +1607,7 @@ test('near-full exact log retries cover maximum decimal fields and threshold bou
         expect([$accepted->accepted, $accepted->snapshot->remaining])->toBe([true, 0]);
         expect($backend->inspect($key, $policy)->remaining)->toBe(0);
     } finally {
-        $transport->execute('return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
+        executeFixtureScript($transport, 'return {tostring(redis.call("DEL",KEYS[1]))}', [$redisKey], [], true);
     }
 });
 
@@ -1618,13 +1621,13 @@ test('near-full suffix retries preserve atomic denial, read budgets and exact ac
     $small = RateLimitCharge::from('suffix-batch', 'small', new SlidingWindowLogPolicy(4, 128));
     $fresh = RateLimitCharge::from('suffix-batch', 'fresh', new FixedWindowPolicy(3, 30));
     $charges = [$early, $fresh, $small, $near];
-    $redisKey = $space->key($near->key);
+    $redisKey = $space->key($near->key->digest);
     $fields = ['1', 'log', $policy->fingerprint, '512', '128', '0', (string) $last, (string) ($last + 128)];
     for ($i = 127; $i >= 0; --$i) {
         array_push($fields, (string) ($last - $i), '4');
     }
     $write = static function (array $fields) use ($transport, $redisKey, $last): void {
-        expect($transport->execute(
+        expect(executeFixtureScript($transport, 
             'redis.call("SET",KEYS[1],ARGV[1],"PXAT",ARGV[2]); return {"ok"}',
             [$redisKey], [implode('|', $fields), (string) ($last + 128)], true,
         ))->toBe(['ok']);

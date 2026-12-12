@@ -3,12 +3,14 @@
 declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/../tests/Support/ScriptFixture.php';
 
 use Componenta\RateLimiter\{RateLimitBatch, RateLimitCharge};
 use Componenta\RateLimiter\Exception\BackendCapacityException;
 use Componenta\RateLimiter\Policy\SlidingWindowLogPolicy;
-use Componenta\RateLimiter\Redis\{RedisAtomicBackend, RedisBackendOptions, RedisKeyspace};
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+use Componenta\RateLimiter\Redis\{RedisAtomicBackend, RedisBackendOptions};
+use Componenta\Redis\RedisKeyspace;
+use Componenta\Redis\Transport\RedisSocketExecutor;
 
 $endpoint = getenv('REDIS_ENDPOINT');
 if ($endpoint === false || $endpoint === '' || getenv('REDIS_ATOMIC') !== '1') {
@@ -34,7 +36,7 @@ LUA;
 
 $executor = new RedisSocketExecutor($endpoint, commandTimeout: 10.0);
 $hashes = static function (array $selected) use ($executor): array {
-    return $executor->execute(
+    return executeFixtureScript($executor, 
         'local r={} for _,key in ipairs(KEYS) do r[#r+1]=redis.sha1hex(redis.call("GET",key)); r[#r+1]=string.format("%.0f",redis.call("PEXPIRETIME",key)) end return r',
         $selected, [], false,
     );
@@ -53,11 +55,11 @@ foreach ([[1024, 4096, 4], [4096, 8192, 2], [8192, 8192, 1]] as [$entries, $aggr
     for ($i = 0; $i <= $count; ++$i) {
         $charge = RateLimitCharge::from('large-log', (string) $i, $policy);
         $charges[] = $charge;
-        $keys[] = $space->key($charge->key);
+        $keys[] = $space->key($charge->key->digest);
     }
 
     try {
-        $seeded = $executor->execute($seed, $keys, [$policy->fingerprint, (string) $entries, (string) $policy->windowMilliseconds], true);
+        $seeded = executeFixtureScript($executor, $seed, $keys, [$policy->fingerprint, (string) $entries, (string) $policy->windowMilliseconds], true);
         if (!isset($seeded[0]) || !is_string($seeded[0]) || !ctype_digit($seeded[0])) {
             throw new RuntimeException('Invalid fixture record size.');
         }
@@ -109,6 +111,6 @@ foreach ([[1024, 4096, 4], [4096, 8192, 2], [8192, 8192, 1]] as [$entries, $aggr
             $count, $entries, $aggregate, $count * $bytes / 1048576, $acceptMs, $denyMs, $count + 1, $overflowMs,
         );
     } finally {
-        $executor->execute('return {tostring(redis.call("DEL",unpack(KEYS)))}', $keys, [], true);
+        executeFixtureScript($executor, 'return {tostring(redis.call("DEL",unpack(KEYS)))}', $keys, [], true);
     }
 }

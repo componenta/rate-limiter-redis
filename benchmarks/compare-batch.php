@@ -3,12 +3,13 @@
 declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/../tests/Support/ScriptFixture.php';
 require_once __DIR__ . '/../tests/Support/ControlledRedisClock.php';
 
 use Componenta\RateLimiter\BucketKey;
 use Componenta\RateLimiter\Policy\{FixedWindowPolicy, GcraPolicy, SlidingWindowCounterPolicy, SlidingWindowLogPolicy, TokenBucketPolicy};
-use Componenta\RateLimiter\Redis\RedisKeyspace;
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+use Componenta\Redis\RedisKeyspace;
+use Componenta\Redis\Transport\RedisSocketExecutor;
 use Componenta\RateLimiter\Tests\TestClock;
 
 $endpoint = getenv('REDIS_ENDPOINT');
@@ -95,13 +96,13 @@ foreach ([8, 32, 128] as $size) {
             $seedBytes[] = $raw;
             $seedDeadline = max($seedDeadline, $now + $reset);
             foreach (array_keys($keys) as $revision) {
-                $keys[$revision][] = $space->key(BucketKey::from('batch', "$size:$mode:$revision:$i"));
+                $keys[$revision][] = $space->key(BucketKey::from('batch', "$size:$mode:$revision:$i")->digest);
             }
         }
 
         try {
             foreach ($keys as $group) {
-                if ($transport->execute($seed, $group, [...$seedBytes, (string) $seedDeadline], true) !== ['ok']) {
+                if (executeFixtureScript($transport, $seed, $group, [...$seedBytes, (string) $seedDeadline], true) !== ['ok']) {
                     throw new RuntimeException('Cannot seed batch comparison.');
                 }
             }
@@ -126,7 +127,7 @@ foreach ([8, 32, 128] as $size) {
                 $order = $i % 2 === 0 ? ['baseline', 'current'] : ['current', 'baseline'];
                 foreach ($order as $revision) {
                     $start = hrtime(true);
-                    $reply = $executor->execute($scripts[$revision], $keys[$revision], $args, true);
+                    $reply = executeFixtureScript($executor, $scripts[$revision], $keys[$revision], $args, true);
                     $elapsed = (hrtime(true) - $start) / 1000;
                     if ($reply !== $expected) {
                         throw new RuntimeException("$size/$mode/$revision produced an incorrect response.");
@@ -141,7 +142,7 @@ foreach ([8, 32, 128] as $size) {
                 array_push($expectedState, $hash, (string) $deadline);
             }
             foreach ($keys as $group) {
-                if ($transport->execute($capture, $group, [], false) !== $expectedState) {
+                if (executeFixtureScript($transport, $capture, $group, [], false) !== $expectedState) {
                     throw new RuntimeException("$size/$mode persisted unexpected bytes or deadlines.");
                 }
             }
@@ -159,7 +160,7 @@ foreach ([8, 32, 128] as $size) {
             );
         } finally {
             foreach ($keys as $group) {
-                $transport->execute($cleanup, $group, [], true);
+                executeFixtureScript($transport, $cleanup, $group, [], true);
             }
         }
     }

@@ -6,8 +6,9 @@ require __DIR__ . '/../vendor/autoload.php';
 
 use Componenta\RateLimiter\{BucketKey,RateLimitBatch,RateLimitCharge};
 use Componenta\RateLimiter\Policy\{FixedWindowPolicy,SlidingWindowLogPolicy,TokenBucketPolicy,GcraPolicy,SlidingWindowCounterPolicy};
-use Componenta\RateLimiter\Redis\{RedisAtomicBackend,RedisKeyspace};
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+use Componenta\RateLimiter\Redis\RedisAtomicBackend;
+use Componenta\Redis\RedisKeyspace;
+use Componenta\Redis\Transport\RedisSocketExecutor;
 
 $endpoint=getenv('REDIS_ENDPOINT') ?: '127.0.0.1:6379';
 $iterations=filter_var(getenv('BENCH_ITERATIONS') ?: '2000',FILTER_VALIDATE_INT,['options'=>['min_range'=>100,'max_range'=>10000]]);

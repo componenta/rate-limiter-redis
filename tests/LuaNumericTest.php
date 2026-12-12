@@ -2,7 +2,9 @@
 
 declare(strict_types=1);
 
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+require_once __DIR__ . '/Support/ScriptFixture.php';
+
+use Componenta\Redis\Transport\RedisSocketExecutor;
 
 test('Lua integer parsing and division are exact across the full supported range', function (): void {
     $endpoint = getenv('REDIS_ENDPOINT');
@@ -41,7 +43,7 @@ LUA;
     $key = ['numeric:' . bin2hex(random_bytes(8))];
     $flush = static function () use ($executor,$script,$key,&$args,&$expected): void {
         if ($args !== []) {
-            expect($executor->execute($script,$key,$args,false))->toBe($expected);
+            expect(executeFixtureScript($executor, $script,$key,$args,false))->toBe($expected);
             $args = $expected = [];
         }
     };
@@ -68,7 +70,7 @@ LUA;
     }
     $flush();
     foreach (['','00','01','-1','+1','1.0','1e2',' 1','1 ','4503599627370496','99999999999999999'] as $bad) {
-        expect($executor->execute($script,$key,[$bad,'1'],false))->toBe(['invalid']);
+        expect(executeFixtureScript($executor, $script,$key,[$bad,'1'],false))->toBe(['invalid']);
     }
 });
 
@@ -98,7 +100,7 @@ LUA;
     $key = ['gcd-test:' . bin2hex(random_bytes(8))];
     $flush = static function () use ($executor,$script,$key,&$arguments,&$expected): void {
         if ($arguments !== []) {
-            expect($executor->execute($script,$key,$arguments,false))->toBe($expected);
+            expect(executeFixtureScript($executor, $script,$key,$arguments,false))->toBe($expected);
             $arguments = $expected = [];
         }
     };

@@ -5,9 +5,10 @@ declare(strict_types=1);
 use Componenta\RateLimiter\{RateLimitBatch, RateLimitCharge};
 use Componenta\RateLimiter\Exception\BackendFailureException;
 use Componenta\RateLimiter\Policy\FixedWindowPolicy;
-use Componenta\RateLimiter\Redis\{RedisAtomicBackend, RedisKeyspace};
-use Componenta\RateLimiter\Redis\Internal\RespConnection;
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+use Componenta\RateLimiter\Redis\RedisAtomicBackend;
+use Componenta\Redis\RedisKeyspace;
+use Componenta\Redis\Transport\Internal\RespConnection;
+use Componenta\Redis\Transport\RedisSocketExecutor;
 use Componenta\RateLimiter\Tests\TestClock;
 
 require_once __DIR__ . '/Support/ControlledRedisClock.php';
@@ -27,7 +28,7 @@ test('automatic cluster failover recovers a warm executor without replaying quot
     $a = RateLimitCharge::from('failover', 'a', new FixedWindowPolicy(4, 60000), 2);
     $b = RateLimitCharge::from('failover', 'b', new FixedWindowPolicy(6, 60000), 3);
     $batch = new RateLimitBatch($a, $b);
-    $keys = [$space->key($a->key), $space->key($b->key)];
+    $keys = [$space->key($a->key->digest), $space->key($b->key->digest)];
 
     // Do not assume a particular slot allocation or replica pairing from
     // redis-cli --cluster create. Find the actual owner by reading the key

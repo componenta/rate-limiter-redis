@@ -2,8 +2,9 @@
 
 declare(strict_types=1);
 
-use Componenta\RateLimiter\Redis\{RedisAtomicBackend, RedisKeyspace, RedisScriptExecutorInterface};
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+use Componenta\RateLimiter\Redis\RedisAtomicBackend;
+use Componenta\Redis\{RedisKeyspace, RedisScriptExecutorInterface};
+use Componenta\Redis\Transport\RedisSocketExecutor;
 use Componenta\RateLimiter\Tests\TestClock;
 
 require_once __DIR__ . '/../../vendor/componenta/rate-limiter/tests/TestClock.php';
@@ -13,25 +14,25 @@ final class ControlledRedisClock implements RedisScriptExecutorInterface
 {
     public function __construct(private readonly RedisScriptExecutorInterface $inner, private readonly TestClock $clock) {}
 
-    public function execute(string $script, array $keys, array $arguments, bool $mutating): array
+    public function executeScript(\Componenta\Redis\RedisScript $script, array $keys, array $arguments, \Componenta\Redis\RedisOperationEffect $effect): array
     {
-        $script = str_replace(
+        $source = str_replace(
             'local M = 4503599627370495',
             "local M = 4503599627370495\nlocal testNow = tonumber(table.remove(ARGV))",
-            $script,
+            $script->source,
             $first,
         );
-        $script = str_replace(
+        $source = str_replace(
             'local time = redis.pcall("TIME")',
             'local time = {string.format("%.0f",math.floor(testNow/1000)), string.format("%.0f",(testNow%1000)*1000)}',
-            $script,
+            $source,
             $second,
         );
         if ($first !== 1 || $second !== 1) {
             throw new LogicException('Test clock injection target changed.');
         }
         $arguments[] = (string) $this->clock->ms;
-        return $this->inner->execute($script, $keys, $arguments, $mutating);
+        return $this->inner->executeScript(new \Componenta\Redis\RedisScript($source, $script->reservesTransportErrors), $keys, $arguments, $effect);
     }
 }
 

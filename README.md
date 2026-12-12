@@ -12,8 +12,8 @@ The unification branch also verifies the exact unpublished core source on the re
 use Componenta\RateLimiter\RateLimiter;
 use Componenta\RateLimiter\Policy\TokenBucketPolicy;
 use Componenta\RateLimiter\Redis\RedisBackend;
-use Componenta\RateLimiter\Redis\RedisKeyspace;
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+use Componenta\Redis\RedisKeyspace;
+use Componenta\Redis\Transport\RedisSocketExecutor;
 
 $executor = new RedisSocketExecutor('127.0.0.1:6379');
 $backend = new RedisBackend($executor, new RedisKeyspace('production:rl'));

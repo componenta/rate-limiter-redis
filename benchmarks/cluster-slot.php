@@ -4,15 +4,15 @@ declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
 
-use Componenta\RateLimiter\Redis\Internal\ClusterSlot;
+use Componenta\Redis\RedisHashSlot;
 
 // Compare the previous strategy (compute a CRC independently for each
 // key) with the actual current batch resolver on the same PHP process.
 function individualSlots(array $keys): ?int
 {
-    $slot = ClusterSlot::of($keys[0]);
+    $slot = RedisHashSlot::of($keys[0]);
     for ($i = 1, $count = count($keys); $i < $count; ++$i) {
-        if (ClusterSlot::of($keys[$i]) !== $slot) {
+        if (RedisHashSlot::of($keys[$i]) !== $slot) {
             return null;
         }
     }
@@ -28,7 +28,7 @@ foreach ([1, 8, 32, 128] as $count) {
         $expected = individualSlots($keys);
         for ($round = 0; $round < 5; ++$round) {
             foreach ($round % 2 === 0 ? ['individual', 'common'] : ['common', 'individual'] as $name) {
-                $resolve = $name === 'individual' ? individualSlots(...) : ClusterSlot::common(...);
+                $resolve = $name === 'individual' ? individualSlots(...) : static fn (array $keys): ?int => RedisHashSlot::common(...$keys);
                 $start = hrtime(true);
                 for ($i = 0; $i < $iterations; ++$i) {
                     $result = $resolve($keys);

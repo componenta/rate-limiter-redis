@@ -5,9 +5,10 @@ declare(strict_types=1);
 use Componenta\RateLimiter\{BucketKey, RateLimitBatch, RateLimitCharge};
 use Componenta\RateLimiter\Exception\UnsupportedPolicyException;
 use Componenta\RateLimiter\Policy\FixedWindowPolicy;
-use Componenta\RateLimiter\Redis\{RedisAtomicBackend, RedisBackend, RedisKeyspace};
-use Componenta\RateLimiter\Redis\Internal\ClusterSlot;
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+use Componenta\RateLimiter\Redis\{RedisAtomicBackend, RedisBackend};
+use Componenta\Redis\RedisKeyspace;
+use Componenta\Redis\RedisHashSlot;
+use Componenta\Redis\Transport\RedisSocketExecutor;
 
 test('real three-primary cluster routes across slots and shares same-slot atomic quota', function (): void {
     $configured = getenv('REDIS_CLUSTER_NODES');
@@ -26,7 +27,7 @@ test('real three-primary cluster routes across slots and shares same-slot atomic
     $keys = [];
     for ($i=0; $i<1000 && count($keys)<3; ++$i) {
         $key = BucketKey::from('cluster', (string) $i);
-        $slot = ClusterSlot::of($space->key($key));
+        $slot = RedisHashSlot::of($space->key($key->digest));
         $range = $slot<=5460 ? 0 : ($slot<=10922 ? 1 : 2);
         $keys[$range] = $key;
     }
@@ -86,10 +87,10 @@ test('distinct hash materials with the same slot can commit and deny a real atom
     // A collision is guaranteed by the finite 16384-slot domain. There
     // are no hash tags in these keys. Skip the migration-test slot so
     // this fixture does not depend on the resharding test's order.
-    $migration = ClusterSlot::of('{migration-test}');
+    $migration = RedisHashSlot::of('{migration-test}');
     for ($i = 0; $i <= 16384; ++$i) {
         $key = BucketKey::from('collision', (string) $i);
-        $candidate = ClusterSlot::of($space->key($key));
+        $candidate = RedisHashSlot::of($space->key($key->digest));
         if ($candidate === $migration) {
             // Reserve the one omitted slot in the collision search below.
             continue;
@@ -106,7 +107,7 @@ test('distinct hash materials with the same slot can commit and deny a real atom
     if ($pair === []) {
         for ($i = 16385; $i < 32768; ++$i) {
             $key = BucketKey::from('collision', (string) $i);
-            $candidate = ClusterSlot::of($space->key($key));
+            $candidate = RedisHashSlot::of($space->key($key->digest));
             if ($candidate === $migration) {
                 continue;
             }
@@ -122,12 +123,12 @@ test('distinct hash materials with the same slot can commit and deny a real atom
         throw new RuntimeException('Cannot construct a distinct-material slot collision.');
     }
     [$a, $b] = $pair;
-    $keys = [$space->key($a), $space->key($b)];
+    $keys = [$space->key($a->digest), $space->key($b->digest)];
     expect($keys[0])->not->toBe($keys[1]);
-    expect(ClusterSlot::common($keys))->toBe($slot);
+    expect(RedisHashSlot::common(...$keys))->toBe($slot);
     // Verify the collision with the actual server, not just the PHP CRC.
     $owner = $slot <= 5460 ? 0 : ($slot <= 10922 ? 1 : 2);
-    $primary = new \Componenta\RateLimiter\Redis\Internal\RespConnection('tcp://' . $nodes[$owner], 1.0, 2.0);
+    $primary = new \Componenta\Redis\Transport\Internal\RespConnection('tcp://' . $nodes[$owner], 1.0, 2.0);
     try {
         foreach ($keys as $key) {
             expect($primary->request(['CLUSTER', 'KEYSLOT', $key]))->toBe($slot);
@@ -173,13 +174,13 @@ test('resharding uses ASK without caching a temporary owner and rejects split ba
     $policy = new FixedWindowPolicy(4,60000);
     $a=RateLimitCharge::from('migration','a',$policy);
     $b=RateLimitCharge::from('migration','b',$policy);
-    $slot=ClusterSlot::of($space->key($a->key));
+    $slot=RedisHashSlot::of($space->key($a->key->digest));
     $sourceIndex=$slot<=5460 ? 0 : ($slot<=10922 ? 1 : 2);
     $destinationIndex=($sourceIndex+1)%3;
     $sourceNode=$nodes[$sourceIndex];
     $destinationNode=$nodes[$destinationIndex];
-    $source=new \Componenta\RateLimiter\Redis\Internal\RespConnection('tcp://' . $sourceNode,1.0,2.0);
-    $destination=new \Componenta\RateLimiter\Redis\Internal\RespConnection('tcp://' . $destinationNode,1.0,2.0);
+    $source=new \Componenta\Redis\Transport\Internal\RespConnection('tcp://' . $sourceNode,1.0,2.0);
+    $destination=new \Componenta\Redis\Transport\Internal\RespConnection('tcp://' . $destinationNode,1.0,2.0);
     $sourceId=$source->request(['CLUSTER','MYID']);
     $destinationId=$destination->request(['CLUSTER','MYID']);
     expect(is_string($sourceId) && strlen($sourceId)===40)->toBeTrue();
@@ -209,9 +210,9 @@ test('resharding uses ASK without caching a temporary owner and rejects split ba
     $colon=strrpos($destinationNode,':');
     $host=substr($destinationNode,0,$colon);
     $port=substr($destinationNode,$colon+1);
-    expect($source->request(['MIGRATE',$host,$port,$space->key($a->key),'0','2000','REPLACE']))->toBe('OK');
+    expect($source->request(['MIGRATE',$host,$port,$space->key($a->key->digest),'0','2000','REPLACE']))->toBe('OK');
     foreach ([$destinationIndex,$sourceIndex,3-$destinationIndex-$sourceIndex] as $index) {
-        $admin=new \Componenta\RateLimiter\Redis\Internal\RespConnection('tcp://' . $nodes[$index],1.0,2.0);
+        $admin=new \Componenta\Redis\Transport\Internal\RespConnection('tcp://' . $nodes[$index],1.0,2.0);
         expect($admin->request(['CLUSTER','SETSLOT',(string)$slot,'NODE',$destinationId]))->toBe('OK');
     }
     try {
@@ -231,7 +232,7 @@ test('cluster slot calculation agrees with the actual Redis server for binary an
         test()->markTestSkipped('Requires a real Redis Cluster.');
     }
     $node = explode(',', $configured)[0];
-    $connection = new \Componenta\RateLimiter\Redis\Internal\RespConnection('tcp://' . $node, 1.0, 2.0);
+    $connection = new \Componenta\Redis\Transport\Internal\RespConnection('tcp://' . $node, 1.0, 2.0);
     $keys = ['', '{', '}', '{}', '{}{later}', '{tag}{second}', '{{tag}}',
         'prefix{tag', 'prefix}suffix{tag}', "prefix{\0\xff}suffix", "prefix\0\xff",
         '{x}{', '{x}{y}', 'x{{}y}z', '123456789'];
@@ -246,7 +247,7 @@ test('cluster slot calculation agrees with the actual Redis server for binary an
     }
     try {
         foreach ($keys as $key) {
-            expect(ClusterSlot::of($key))->toBe($connection->request(['CLUSTER', 'KEYSLOT', $key]));
+            expect(RedisHashSlot::of($key))->toBe($connection->request(['CLUSTER', 'KEYSLOT', $key]));
         }
     } finally {
         $connection->close();

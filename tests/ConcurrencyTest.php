@@ -4,8 +4,9 @@ declare(strict_types=1);
 
 use Componenta\RateLimiter\{BucketKey, RateLimitBatch, RateLimitCharge};
 use Componenta\RateLimiter\Policy\FixedWindowPolicy;
-use Componenta\RateLimiter\Redis\{RedisAtomicBackend, RedisBackend, RedisKeyspace};
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+use Componenta\RateLimiter\Redis\{RedisAtomicBackend, RedisBackend};
+use Componenta\Redis\RedisKeyspace;
+use Componenta\Redis\Transport\RedisSocketExecutor;
 
 test('parallel processes cannot overspend one or several quotas', function (): void {
     $endpoint = getenv('REDIS_ENDPOINT');

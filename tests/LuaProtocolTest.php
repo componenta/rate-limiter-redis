@@ -2,11 +2,14 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/Support/ScriptFixture.php';
+
 use Componenta\RateLimiter\{RateLimitBatch, RateLimitCharge};
 use Componenta\RateLimiter\Exception\IndeterminateOperationException;
 use Componenta\RateLimiter\Policy\FixedWindowPolicy;
-use Componenta\RateLimiter\Redis\{RedisAtomicBackend, RedisKeyspace, RedisScriptExecutorInterface};
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+use Componenta\RateLimiter\Redis\RedisAtomicBackend;
+use Componenta\Redis\{RedisKeyspace, RedisScriptExecutorInterface};
+use Componenta\Redis\Transport\RedisSocketExecutor;
 use Componenta\RateLimiter\Tests\TestClock;
 
 require_once __DIR__ . '/Support/ControlledRedisClock.php';
@@ -22,14 +25,14 @@ final class LuaCommitAcknowledgementFault implements RedisScriptExecutorInterfac
         private readonly string $replacement,
     ) {}
 
-    public function execute(string $script, array $keys, array $arguments, bool $mutating): array
+    public function executeScript(\Componenta\Redis\RedisScript $script, array $keys, array $arguments, \Componenta\Redis\RedisOperationEffect $effect): array
     {
-        if (substr_count($script, $this->needle) !== 1) {
+        if (substr_count($script->source, $this->needle) !== 1) {
             throw new LogicException('Expected exactly one acknowledgement injection target.');
         }
         ++$this->calls;
-        return $this->inner->execute(
-            str_replace($this->needle, $this->replacement, $script), $keys, $arguments, $mutating,
+        return $this->inner->executeScript(
+            new \Componenta\Redis\RedisScript(str_replace($this->needle, $this->replacement, $script->source)), $keys, $arguments, $effect,
         );
     }
 }
@@ -53,10 +56,10 @@ test('unexpected final Lua write acknowledgements never certify success or repla
     $backend = new RedisAtomicBackend($executor, $space);
     $a = RateLimitCharge::from('ack', 'a', new FixedWindowPolicy(4, 60000));
     $b = RateLimitCharge::from('ack', 'b', new FixedWindowPolicy(6, 60000));
-    $keys = [$space->key($a->key), $space->key($b->key)];
+    $keys = [$space->key($a->key->digest), $space->key($b->key->digest)];
 
     // Start with live state on both keys and exact absolute deadlines.
-    $capture = static fn (): array => $transport->execute(
+    $capture = static fn (): array => executeFixtureScript($transport, 
         'local r={} for _,key in ipairs(KEYS) do local raw=redis.call("GET",key); r[#r+1]=raw or "absent"; r[#r+1]=string.format("%.0f",redis.call("PEXPIRETIME",key)); end return r',
         $keys, [], false,
     );
@@ -115,7 +118,7 @@ test('unexpected final Lua write acknowledgements never certify success or repla
         expect($backend->inspect($a->key, $a->policy)->remaining)
             ->toBe(!$committed ? 2 : ($operation === 'reset' ? 3 : 1));
     } finally {
-        $transport->execute('return {tostring(redis.call("DEL",unpack(KEYS)))}', $keys, [], true);
+        executeFixtureScript($transport, 'return {tostring(redis.call("DEL",unpack(KEYS)))}', $keys, [], true);
     }
 })->with([
     ['single', false, 'false'],
@@ -144,12 +147,12 @@ test('raw Lua requests validate every argument and key before any quota mutation
     $policy = new FixedWindowPolicy(4, 60000);
     $a = RateLimitCharge::from('args', 'a', $policy);
     $b = RateLimitCharge::from('args', 'b', $policy);
-    $keys = [$space->key($a->key), $space->key($b->key)];
+    $keys = [$space->key($a->key->digest), $space->key($b->key->digest)];
     $backend = new RedisAtomicBackend($executor, $space);
     $bounds = ['consume', '1024', '65536', '1048576', '86400000', '4096'];
     $charge = ['fixed', $policy->fingerprint, '4', '60000', '0', '1'];
     $valid = [...$bounds, ...$charge];
-    $capture = static fn (): array => $transport->execute(
+    $capture = static fn (): array => executeFixtureScript($transport, 
         'local r={} for _,key in ipairs(KEYS) do local raw=redis.call("GET",key); r[#r+1]=raw or "absent"; r[#r+1]=string.format("%.0f",redis.call("PEXPIRETIME",key)); end return r',
         $keys, [], false,
     );
@@ -182,7 +185,7 @@ test('raw Lua requests validate every argument and key before any quota mutation
             }
         }
         foreach ($bad as $arguments) {
-            expect($executor->execute($source, [$keys[0]], $arguments, true))->toBe(['error', 'unsupported']);
+            expect(executeFixtureScript($executor, $source, [$keys[0]], $arguments, true))->toBe(['error', 'unsupported']);
             expect($capture())->toBe($before);
         }
 
@@ -197,17 +200,17 @@ test('raw Lua requests validate every argument and key before any quota mutation
             [$keys, array_replace($batch, [0 => 'reset'])],
             [$keys, $valid],
         ] as [$requestKeys, $arguments]) {
-            expect($executor->execute($source, $requestKeys, $arguments, true))->toBe(['error', 'unsupported']);
+            expect(executeFixtureScript($executor, $source, $requestKeys, $arguments, true))->toBe(['error', 'unsupported']);
             expect($capture())->toBe($before);
         }
 
         // Positive controls: the same raw request is admissible and a
         // normal denial is distinguishable from invalid protocol input.
-        expect($executor->execute($source, [$keys[0]], $valid, true))->toBe(['ok', '0', '60000', '0', '60000']);
+        expect(executeFixtureScript($executor, $source, [$keys[0]], $valid, true))->toBe(['ok', '0', '60000', '0', '60000']);
         expect($capture())->toBe($before);
-        expect($executor->execute($source, [$keys[1]], $valid, true))->toBe(['ok', '1', '0', '2', '60000']);
+        expect(executeFixtureScript($executor, $source, [$keys[1]], $valid, true))->toBe(['ok', '1', '0', '2', '60000']);
         expect($backend->inspect($b->key, $policy)->remaining)->toBe(2);
     } finally {
-        $transport->execute('return {tostring(redis.call("DEL",unpack(KEYS)))}', $keys, [], true);
+        executeFixtureScript($transport, 'return {tostring(redis.call("DEL",unpack(KEYS)))}', $keys, [], true);
     }
 });

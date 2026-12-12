@@ -2,21 +2,24 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/Support/ScriptFixture.php';
+
 use Componenta\RateLimiter\{BucketKey, RateLimitBatch, RateLimitCharge};
 use Componenta\RateLimiter\Exception\{BackendCapacityException, BackendFailureException, IndeterminateOperationException, PolicyMismatchException, UnsupportedPolicyException};
 use Componenta\RateLimiter\Policy\{FixedWindowPolicy, SlidingWindowLogPolicy};
-use Componenta\RateLimiter\Redis\{RedisAtomicBackend, RedisBackend, RedisBackendOptions, RedisKeyspace, RedisScriptExecutorInterface};
-use Componenta\RateLimiter\Redis\Internal\ClusterSlot;
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+use Componenta\RateLimiter\Redis\{RedisAtomicBackend, RedisBackend, RedisBackendOptions};
+use Componenta\Redis\{RedisKeyspace, RedisScriptExecutorInterface};
+use Componenta\Redis\RedisHashSlot;
+use Componenta\Redis\Transport\RedisSocketExecutor;
 
 final class RecordingExecutor implements RedisScriptExecutorInterface
 {
     public array $reply = ['ok', '1', '0', '2', '1000'];
     public array $calls = [];
 
-    public function execute(string $script, array $keys, array $arguments, bool $mutating): array
+    public function executeScript(\Componenta\Redis\RedisScript $script, array $keys, array $arguments, \Componenta\Redis\RedisOperationEffect $effect): array
     {
-        $this->calls[] = [$keys, $arguments, $mutating];
+        $this->calls[] = [$keys, $arguments, $effect === \Componenta\Redis\RedisOperationEffect::MayMutate];
         return $this->reply;
     }
 }
@@ -24,10 +27,10 @@ final class RecordingExecutor implements RedisScriptExecutorInterface
 test('canonical keyspace and cluster slot vectors', function (): void {
     $bucket = BucketKey::from('api', 'user:1');
     $space = new RedisKeyspace('production', 'auth');
-    expect($space->key($bucket))->toBe('production:{auth}:' . $bucket->digest)
-        ->and(ClusterSlot::of('123456789'))->toBe(0x31c3)
-        ->and(ClusterSlot::of('x:{auth}:one'))->toBe(ClusterSlot::of('y:{auth}:two'));
-    expect(fn () => new RedisKeyspace('wrong{tag}'))->toThrow(InvalidArgumentException::class);
+    expect($space->key($bucket->digest))->toBe('production:{auth}:' . $bucket->digest)
+        ->and(RedisHashSlot::of('123456789'))->toBe(0x31c3)
+        ->and(RedisHashSlot::of('x:{auth}:one'))->toBe(RedisHashSlot::of('y:{auth}:two'));
+    expect(fn () => new RedisBackend(new RecordingExecutor(), new RedisKeyspace('wrong{tag}')))->toThrow(InvalidArgumentException::class);
 });
 
 test('protocol preserves the core policy identity and distinguishes inspection', function (): void {
@@ -80,7 +83,7 @@ test('batch response is ordered and preserves snapshots on denial', function ():
 
 test('cross-slot cluster requests fail before connecting', function (): void {
     $executor = new RedisSocketExecutor(cluster: true);
-    expect(fn () => $executor->execute('return {}',['{a}:x','{b}:y'],[],true))->toThrow(UnsupportedPolicyException::class);
+    expect(fn () => executeFixtureScript($executor, 'return {}',['{a}:x','{b}:y'],[],true))->toThrow(InvalidArgumentException::class);
 });
 
 
@@ -153,7 +156,7 @@ test('invalid wire replies cannot be mistaken for valid quota decisions', functi
 
 test('executor exceptions preserve a declared failure but classify unexpected failures conservatively', function (): void {
     $executor=new class implements RedisScriptExecutorInterface {
-        public function execute(string $script,array $keys,array $arguments,bool $mutating):array {
+        public function executeScript(\Componenta\Redis\RedisScript $script, array $keys, array $arguments, \Componenta\Redis\RedisOperationEffect $effect): array {
             throw new RuntimeException('Unexpected transport failure.');
         }
     };
@@ -206,7 +209,7 @@ test('invalid transport arguments do not open a connection', function (): void {
     $executor=new RedisSocketExecutor('127.0.0.1:1');
     foreach ([[[],[]],[[1],[]],[['x'],[1]],[[2=>'x'],[]],[['x'],[2=>'a']],
         [array_fill(0,129,'x'),[]],[['x'],array_fill(0,1025,'a')]] as [$keys,$args]) {
-        expect(fn()=> $executor->execute('return {}',$keys,$args,true))->toThrow(InvalidArgumentException::class);
+        expect(fn()=> executeFixtureScript($executor, 'return {}',$keys,$args,true))->toThrow(InvalidArgumentException::class);
     }
 });
 
@@ -258,7 +261,7 @@ function redisConfigWire(string $class, array $fields): string
 
 test('Redis value configurations preserve validated native serialization', function (): void {
     foreach ([
-        new RedisKeyspace(),
+        new RedisKeyspace('componenta:rl:v1'),
         new RedisKeyspace('production:auth', 'shared'),
         new RedisBackendOptions(),
         new RedisBackendOptions(64, 4096, 8, 8192, 120000),
@@ -270,7 +273,7 @@ test('Redis value configurations preserve validated native serialization', funct
 });
 
 test('native restoration cannot bypass keyspace validation or inject hash tags', function (array $fields): void {
-    expect(fn () => unserialize(redisConfigWire(RedisKeyspace::class, $fields)))
+    expect(fn () => new RedisBackend(new RecordingExecutor(), unserialize(redisConfigWire(RedisKeyspace::class, $fields))))
         ->toThrow(InvalidArgumentException::class);
 })->with([
     [['prefix' => '{foreign}', 'hashTag' => null]],
@@ -311,10 +314,10 @@ test('missing serialized resource option is rejected rather than defaulted', fun
 });
 
 test('an indeterminate custom executor failure is only indeterminate for a mutation', function (): void {
-    $failure = new IndeterminateOperationException('Unknown command result.');
+    $failure = new \Componenta\Redis\Exception\RedisIndeterminateException('Unknown command result.');
     $executor = new class($failure) implements RedisScriptExecutorInterface {
-        public function __construct(private readonly IndeterminateOperationException $failure) {}
-        public function execute(string $script, array $keys, array $arguments, bool $mutating): array
+        public function __construct(private readonly \Componenta\Redis\Exception\RedisIndeterminateException $failure) {}
+        public function executeScript(\Componenta\Redis\RedisScript $script, array $keys, array $arguments, \Componenta\Redis\RedisOperationEffect $effect): array
         {
             throw $this->failure;
         }
@@ -546,7 +549,7 @@ test('bytewise slot calculation matches the polynomial reference for every two-b
     // Includes every two-byte value, including embedded NUL and non-UTF8.
     for ($i = 0; $i < 65536; ++$i) {
         $key = pack('n', $i);
-        if (ClusterSlot::of($key) !== referenceRedisClusterSlot($key)) {
+        if (RedisHashSlot::of($key) !== referenceRedisClusterSlot($key)) {
             throw new RuntimeException('Slot mismatch for key ' . bin2hex($key));
         }
     }
@@ -564,11 +567,11 @@ test('bytewise slot calculation matches the polynomial reference for every two-b
         };
     }
     foreach ($keys as $key) {
-        expect(ClusterSlot::of($key))->toBe(referenceRedisClusterSlot($key));
+        expect(RedisHashSlot::of($key))->toBe(referenceRedisClusterSlot($key));
     }
     // Redis hashes the whole key when the first brace pair is empty.
-    expect(ClusterSlot::of('{}{later}'))->toBe(referenceRedisClusterSlot('{}{later}'));
-    expect(ClusterSlot::of('{x}{y}'))->toBe(ClusterSlot::of('x'));
+    expect(RedisHashSlot::of('{}{later}'))->toBe(referenceRedisClusterSlot('{}{later}'));
+    expect(RedisHashSlot::of('{x}{y}'))->toBe(RedisHashSlot::of('x'));
 });
 
 
@@ -983,7 +986,7 @@ test('oversized transport lists are rejected before allocating another list', fu
         $baseline = memory_get_usage(false);
         memory_reset_peak_usage();
         try {
-            $executor->execute('return {}', $keys, $arguments, true);
+            executeFixtureScript($executor, 'return {}', $keys, $arguments, true);
             throw new RuntimeException('Oversized argument list was not rejected.');
         } catch (InvalidArgumentException) {
             return memory_get_peak_usage(false) - $baseline;
@@ -1007,7 +1010,7 @@ test('common cluster slot accepts exact shared materials and true collisions whi
         $groups[referenceRedisClusterSlot($key)][] = $key;
     }
     foreach ($groups as $slot => $keys) {
-        if (ClusterSlot::common($keys) !== $slot || ClusterSlot::common(array_reverse($keys)) !== $slot) {
+        if (RedisHashSlot::common(...$keys) !== $slot || RedisHashSlot::common(...array_reverse($keys)) !== $slot) {
             throw new RuntimeException('Rejected a true Redis hash-slot collision.');
         }
     }
@@ -1026,11 +1029,11 @@ test('common cluster slot accepts exact shared materials and true collisions whi
         foreach ([1, 8, 32, 128] as $size) {
             $tag = str_repeat('a', $length);
             $keys = array_map(static fn (int $i): string => 'p:{' . $tag . '}:' . $i, range(1, $size));
-            expect(ClusterSlot::common($keys))->toBe($oracle($keys));
+            expect(RedisHashSlot::common(...$keys))->toBe($oracle($keys));
             foreach ([0, intdiv($size, 2), $size - 1] as $position) {
                 $changed = $keys;
                 $changed[$position] = '{foreign}:' . $position;
-                expect(ClusterSlot::common($changed))->toBe($oracle($changed));
+                expect(RedisHashSlot::common(...$changed))->toBe($oracle($changed));
             }
         }
     }
@@ -1045,7 +1048,7 @@ test('common cluster slot accepts exact shared materials and true collisions whi
         ['0', '0'],
         ['', ''],
     ] as $keys) {
-        expect(ClusterSlot::common($keys))->toBe($oracle($keys));
+        expect(RedisHashSlot::common(...$keys))->toBe($oracle($keys));
     }
     for ($i = 0; $i < 2000; ++$i) {
         $tag = $random->getBytes($random->getInt(1, 128));
@@ -1060,7 +1063,7 @@ test('common cluster slot accepts exact shared materials and true collisions whi
                 default => $j % 2 === 0 ? 'x{' . $tag . '}' : $tag,
             };
         }
-        if (ClusterSlot::common($keys) !== $oracle($keys)) {
+        if (RedisHashSlot::common(...$keys) !== $oracle($keys)) {
             throw new RuntimeException('Common slot diverged from the polynomial reference.');
         }
     }

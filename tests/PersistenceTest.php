@@ -4,9 +4,10 @@ declare(strict_types=1);
 
 use Componenta\RateLimiter\{BucketKey, RateLimitBatch, RateLimitCharge};
 use Componenta\RateLimiter\Policy\{FixedWindowPolicy, SlidingWindowLogPolicy, SlidingWindowCounterPolicy, TokenBucketPolicy, GcraPolicy};
-use Componenta\RateLimiter\Redis\{RedisAtomicBackend, RedisBackend, RedisKeyspace};
-use Componenta\RateLimiter\Redis\Internal\RespConnection;
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+use Componenta\RateLimiter\Redis\{RedisAtomicBackend, RedisBackend};
+use Componenta\Redis\RedisKeyspace;
+use Componenta\Redis\Transport\Internal\RespConnection;
+use Componenta\Redis\Transport\RedisSocketExecutor;
 use Componenta\RateLimiter\Tests\TestClock;
 
 require_once __DIR__ . '/Support/ControlledRedisClock.php';
@@ -51,7 +52,7 @@ test('AOF restart preserves quota bytes, absolute expiry and subsequent decision
     $capture = static function () use ($admin,$space,$charges): array {
         $records = [];
         foreach ($charges as $charge) {
-            $key = $space->key($charge->key);
+            $key = $space->key($charge->key->digest);
             $records[] = [$admin->request(['GET',$key]),$admin->request(['PEXPIRETIME',$key])];
         }
         return $records;
@@ -76,7 +77,7 @@ test('AOF restart preserves quota bytes, absolute expiry and subsequent decision
             expect(is_string($raw) && $deadline > $clock->ms)->toBeTrue();
         }
         expect($realTime->consume($short,$shortPolicy,1)->accepted)->toBeTrue();
-        $shortDeadline = $admin->request(['PEXPIRETIME',$space->key($short)]);
+        $shortDeadline = $admin->request(['PEXPIRETIME',$space->key($short->digest)]);
         expect($shortDeadline)->toBeGreaterThan((int)(microtime(true)*1000));
         $payload = json_encode(['now'=>$clock->ms,'prefix'=>$prefix,'records'=>$records,'snapshots'=>$snapshots,'shortDeadline'=>$shortDeadline],JSON_THROW_ON_ERROR);
         expect(file_put_contents($fixture,$payload))->toBe(strlen($payload));
@@ -93,7 +94,7 @@ test('AOF restart preserves quota bytes, absolute expiry and subsequent decision
         // Expiration happened before recovery. The absolute deadline must
         // not become a fresh relative TTL when AOF commands are replayed.
         expect((int)(microtime(true)*1000))->toBeGreaterThanOrEqual($metadata['shortDeadline']);
-        expect($admin->request(['GET',$space->key($short)]))->toBeNull();
+        expect($admin->request(['GET',$space->key($short->digest)]))->toBeNull();
         expect($realTime->inspect($short,$shortPolicy)->remaining)->toBe(1);
         if ($atomic) {
             expect($backend->consumeMany(new RateLimitBatch(...$charges))->accepted)->toBeTrue();

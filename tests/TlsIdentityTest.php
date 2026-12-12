@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-use Componenta\RateLimiter\Redis\Internal\TlsCertificateIdentity;
+use Componenta\Redis\Transport\Internal\TlsCertificateIdentity;
 
 /** A structural fixture only: never used as a trusted or signed certificate. */
 function tlsDerField(int $tag, string $value): string

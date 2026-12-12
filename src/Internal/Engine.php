@@ -7,19 +7,30 @@ namespace Componenta\RateLimiter\Redis\Internal;
 use Componenta\RateLimiter\{CompositeRateLimitResult, RateLimitCharge, RateLimitSnapshot};
 use Componenta\RateLimiter\Exception\{BackendCapacityException, BackendFailureException, ClockRegressionException, IndeterminateOperationException, InvalidStoredStateException, PolicyMismatchException, UnsupportedPolicyException};
 use Componenta\RateLimiter\Policy\{FixedWindowPolicy, GcraPolicy, SlidingWindowCounterPolicy, SlidingWindowLogPolicy, TokenBucketPolicy};
-use Componenta\RateLimiter\Redis\{RedisBackendOptions, RedisKeyspace, RedisScriptExecutorInterface};
+use Componenta\RateLimiter\Redis\RedisBackendOptions;
+use Componenta\Redis\{RedisKeyspace, RedisOperationEffect, RedisScript, RedisScriptExecutorInterface};
+use Componenta\Redis\Exception\RedisNotExecutedException;
 
 /** @internal */
 final class Engine
 {
-    private readonly string $script;
+    private readonly RedisScript $script;
 
     public function __construct(
         private readonly RedisScriptExecutorInterface $executor,
         private readonly RedisKeyspace $keyspace,
         private readonly RedisBackendOptions $options,
     ) {
-        $this->script = ScriptSource::load(__DIR__ . '/../../resources/lua/transition.lua');
+        if (preg_match('/\A[A-Za-z0-9:_-]{1,128}\z/', $keyspace->prefix) !== 1
+            || ($keyspace->hashTag !== null && preg_match('/\A[A-Za-z0-9:_-]{1,128}\z/', $keyspace->hashTag) !== 1)) {
+            throw new \InvalidArgumentException('Invalid Redis rate limiter keyspace.');
+        }
+        // The packaged script uses pcall for Redis commands and returns domain
+        // failures as arrays; reserved transport errors are not script results.
+        $this->script = new RedisScript(
+            ScriptSource::load(__DIR__ . '/../../resources/lua/transition.lua'),
+            reservesTransportErrors: true,
+        );
     }
 
     /** @param non-empty-list<RateLimitCharge> $charges */
@@ -352,7 +363,7 @@ final class Engine
             if (self::horizon($charge) > $this->options->maxRecoveryHorizonMilliseconds) {
                 throw new UnsupportedPolicyException('Policy recovery horizon exceeds backend bound.');
             }
-            $keys[] = $this->keyspace->key($charge->key);
+            $keys[] = $this->keyspace->key($charge->key->digest);
             array_push($arguments, $algorithm, $policy->fingerprint, (string) $policy->capacity, (string) $p, (string) $q, (string) $charge->cost);
         }
         if (count(array_unique($keys)) !== count($keys)) {
@@ -360,20 +371,28 @@ final class Engine
         }
         $mutating = $operation !== 'inspect';
         try {
-            $response = $this->executor->execute($this->script, $keys, $arguments, $mutating);
-        } catch (IndeterminateOperationException $e) {
-            // Inspection never submits a quota mutation. An executor may use
-            // a conservative error classification, but the backend knows
-            // that no quota debit or reset could have committed.
-            throw $mutating ? $e : new BackendFailureException('Redis inspection failed.', 0, $e);
-        } catch (\Componenta\RateLimiter\Exception\RateLimiterExceptionInterface $e) {
-            throw $e;
+            $response = $this->executor->executeScript(
+                $this->script,
+                $keys,
+                $arguments,
+                $mutating ? RedisOperationEffect::MayMutate : RedisOperationEffect::ReadOnly,
+            );
+        } catch (RedisNotExecutedException $e) {
+            throw match ($e->serverErrorCode) {
+                'OOM' => new BackendCapacityException('Redis memory capacity exhausted.', 0, $e),
+                'CROSSSLOT' => new UnsupportedPolicyException('Redis rejected a cross-slot operation.', 0, $e),
+                default => new BackendFailureException($e->getMessage(), 0, $e),
+            };
+        } catch (\InvalidArgumentException $e) {
+            // The common executor contract guarantees local argument failures
+            // precede dispatch (including a locally rejected cluster slot).
+            throw new UnsupportedPolicyException('Redis executor rejected the operation configuration.', 0, $e);
         } catch (\Throwable $e) {
             throw $mutating
                 ? new IndeterminateOperationException('Unexpected executor failure; operation may have committed.', 0, $e)
                 : new BackendFailureException('Unexpected executor inspection failure.', 0, $e);
         }
-        if (!array_is_list($response)) {
+        if (!is_array($response) || !array_is_list($response)) {
             throw $mutating
                 ? new IndeterminateOperationException('Malformed Redis response.')
                 : new BackendFailureException('Malformed Redis response.');

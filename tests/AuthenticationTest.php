@@ -5,9 +5,10 @@ declare(strict_types=1);
 use Componenta\RateLimiter\BucketKey;
 use Componenta\RateLimiter\Exception\BackendFailureException;
 use Componenta\RateLimiter\Policy\FixedWindowPolicy;
-use Componenta\RateLimiter\Redis\{RedisBackend,RedisKeyspace};
-use Componenta\RateLimiter\Redis\Internal\RespConnection;
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+use Componenta\RateLimiter\Redis\RedisBackend;
+use Componenta\Redis\RedisKeyspace;
+use Componenta\Redis\Transport\Internal\RespConnection;
+use Componenta\Redis\Transport\RedisSocketExecutor;
 
 test('authenticated restricted Redis users cannot modify unauthorized quotas', function (): void {
     $endpoint=getenv('REDIS_ENDPOINT');
@@ -38,7 +39,7 @@ test('authenticated restricted Redis users cannot modify unauthorized quotas', f
         $wrong=new RedisBackend(new RedisSocketExecutor($endpoint,username:$user,password:'wrong-password'),$space);
         expect(fn()=> $wrong->consume($key,$policy,1))->toThrow(BackendFailureException::class);
     } finally {
-        $admin->request(['DEL',$space->key($key)]);
+        $admin->request(['DEL',$space->key($key->digest)]);
         $admin->request(['ACL','DELUSER',$user]);
     }
 });
@@ -57,7 +58,7 @@ test('each denied pre-commit Redis command reports a known failure and preserves
     $a = BucketKey::from('acl', 'a');
     $b = BucketKey::from('acl', 'b');
     $policy = new FixedWindowPolicy(4, 60000);
-    $keys = [$space->key($a), $space->key($b)];
+    $keys = [$space->key($a->digest), $space->key($b->digest)];
     $atomic = getenv('REDIS_ATOMIC') === '1';
 
     try {
@@ -125,7 +126,7 @@ test('a live Redis executor recovers from script cache flush and a server-closed
     $password = bin2hex(random_bytes(16));
     $space = new RedisKeyspace($user);
     $key = BucketKey::from('recovery', 'a');
-    $redisKey = $space->key($key);
+    $redisKey = $space->key($key->digest);
     $policy = new FixedWindowPolicy(4, 60000);
 
     try {

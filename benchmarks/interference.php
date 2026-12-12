@@ -3,11 +3,13 @@
 declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/../tests/Support/ScriptFixture.php';
 
 use Componenta\RateLimiter\BucketKey;
 use Componenta\RateLimiter\Policy\{FixedWindowPolicy, SlidingWindowLogPolicy};
-use Componenta\RateLimiter\Redis\{RedisBackend, RedisBackendOptions, RedisKeyspace};
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+use Componenta\RateLimiter\Redis\{RedisBackend, RedisBackendOptions};
+use Componenta\Redis\RedisKeyspace;
+use Componenta\Redis\Transport\RedisSocketExecutor;
 
 $endpoint = getenv('REDIS_ENDPOINT');
 if ($endpoint === false || $endpoint === '' || !function_exists('pcntl_fork')) {
@@ -35,7 +37,7 @@ $log = new SlidingWindowLogPolicy($entries, 600000);
 $fixed = new FixedWindowPolicy(1000, 600000);
 $heavyKey = BucketKey::from('interference', 'heavy');
 $probeKey = BucketKey::from('interference', 'probe');
-$keys = [$space->key($heavyKey), $space->key($probeKey)];
+$keys = [$space->key($heavyKey->digest), $space->key($probeKey->digest)];
 
 $seed = <<<'LUA'
 local time=redis.call("TIME")
@@ -88,7 +90,7 @@ $parent = $child = null;
 $pid = -1;
 try {
     $seeder = new RedisSocketExecutor($endpoint, commandTimeout: 10.0);
-    if ($seeder->execute($seed, [$keys[0]], [$log->fingerprint, (string) $log->capacity, (string) $log->windowMilliseconds], true) !== ['ok']) {
+    if (executeFixtureScript($seeder, $seed, [$keys[0]], [$log->fingerprint, (string) $log->capacity, (string) $log->windowMilliseconds], true) !== ['ok']) {
         throw new RuntimeException('Cannot seed the full rolling journal.');
     }
     // Never inherit a live Redis socket across fork.
@@ -191,7 +193,7 @@ try {
     if ($pid > 0) {
         pcntl_waitpid($pid, $status);
     }
-    (new RedisSocketExecutor($endpoint, commandTimeout: 10.0))->execute(
+    executeFixtureScript(new RedisSocketExecutor($endpoint, commandTimeout: 10.0), 
         'return {tostring(redis.call("DEL",unpack(KEYS)))}', $keys, [], true,
     );
 }

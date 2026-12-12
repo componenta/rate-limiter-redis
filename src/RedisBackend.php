@@ -7,6 +7,7 @@ namespace Componenta\RateLimiter\Redis;
 use Componenta\RateLimiter\{BucketKey, RateLimitBackendInterface, RateLimitCharge, RateLimitResult, RateLimitSnapshot};
 use Componenta\RateLimiter\Policy\{FixedWindowPolicy, GcraPolicy, SlidingWindowCounterPolicy, SlidingWindowLogPolicy, TokenBucketPolicy};
 use Componenta\RateLimiter\Redis\Internal\Engine;
+use Componenta\Redis\{RedisKeyspace, RedisScriptExecutorInterface};
 
 final class RedisBackend implements RateLimitBackendInterface
 {
@@ -14,7 +15,7 @@ final class RedisBackend implements RateLimitBackendInterface
 
     public function __construct(
         RedisScriptExecutorInterface $executor,
-        RedisKeyspace $keyspace = new RedisKeyspace(),
+        RedisKeyspace $keyspace = new RedisKeyspace('componenta:rl:v1'),
         RedisBackendOptions $options = new RedisBackendOptions(),
     ) {
         $this->engine = new Engine($executor, $keyspace, $options);

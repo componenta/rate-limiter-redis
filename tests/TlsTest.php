@@ -2,17 +2,20 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/Support/ScriptFixture.php';
+
 use Componenta\RateLimiter\BucketKey;
 use Componenta\RateLimiter\Exception\BackendFailureException;
 use Componenta\RateLimiter\Policy\FixedWindowPolicy;
-use Componenta\RateLimiter\Redis\{RedisBackend, RedisKeyspace};
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+use Componenta\RateLimiter\Redis\RedisBackend;
+use Componenta\Redis\RedisKeyspace;
+use Componenta\Redis\Transport\RedisSocketExecutor;
 
 /**
  * Do not suppress arbitrary diagnostics in the suite. OpenSSL reports expected
  * certificate/connection failures as warnings even with @ on the socket call.
  */
-function expectTlsConnectionFailure(callable $operation): void
+function expectTlsConnectionFailure(callable $operation, string $expectedClass = BackendFailureException::class): void
 {
     $unexpected = [];
     set_error_handler(static function (int $severity, string $message) use (&$unexpected): bool {
@@ -25,7 +28,7 @@ function expectTlsConnectionFailure(callable $operation): void
         return true;
     });
     try {
-        expect($operation)->toThrow(BackendFailureException::class);
+        expect($operation)->toThrow($expectedClass);
     } finally {
         restore_error_handler();
     }
@@ -76,6 +79,11 @@ test('real Redis TLS validates CA and peer identity and supports mutual TLS', fu
 });
 
 
+function expectTlsTransportFailure(callable $operation): void
+{
+    expectTlsConnectionFailure($operation, \Componenta\Redis\Exception\RedisNotExecutedException::class);
+}
+
 test('an unresponsive TLS peer cannot consume the default PHP socket timeout', function (float $connectTimeout): void {
     if (getenv('REDIS_TLS_ENDPOINT') === false || !function_exists('pcntl_fork')) {
         test()->markTestSkipped('Requires TLS test environment and pcntl.');
@@ -107,7 +115,7 @@ test('an unresponsive TLS peer cannot consume the default PHP socket timeout', f
     try {
         $executor = new RedisSocketExecutor($endpoint, tls: true, connectTimeout: $connectTimeout, commandTimeout: 1.0);
         $started = hrtime(true);
-        expectTlsConnectionFailure(fn () => $executor->execute('return {"ok"}', ['tls-timeout'], [], true));
+        expectTlsTransportFailure(fn () => executeFixtureScript($executor, 'return {"ok"}', ['tls-timeout'], [], true));
         $elapsed = (hrtime(true) - $started) / 1e9;
         // Allow substantial scheduler slack but not a full wait for EOF.
         expect($elapsed)->toBeLessThan(1.5);
@@ -209,7 +217,7 @@ test('IPv6 TLS verifies the literal IP SAN for both supported TLS versions', fun
         test()->markTestSkipped('Requires TLS fixtures and pcntl.');
     }
     $ca = $dir . '/ca.crt';
-    $operation = static fn (RedisSocketExecutor $executor): array => $executor->execute('return {"ok"}', ['ipv6-tls'], [], true);
+    $operation = static fn (RedisSocketExecutor $executor): array => executeFixtureScript($executor, 'return {"ok"}', ['ipv6-tls'], [], true);
 
     ipv6TlsPeer($dir . '/ipv6.crt', $dir . '/ipv6.key', $protocol, true,
         static function (string $endpoint) use ($ca, $operation): void {
@@ -223,7 +231,7 @@ test('IPv6 TLS verifies the literal IP SAN for both supported TLS versions', fun
     ipv6TlsPeer($dir . '/server.crt', $dir . '/server.key', $protocol, false,
         static function (string $endpoint) use ($ca, $operation): void {
             $executor = new RedisSocketExecutor($endpoint, tls: true, tlsCaFile: $ca);
-            expectTlsConnectionFailure(fn () => $operation($executor));
+            expectTlsTransportFailure(fn () => $operation($executor));
         });
 })->with([STREAM_CRYPTO_METHOD_TLSv1_2_SERVER, STREAM_CRYPTO_METHOD_TLSv1_3_SERVER]);
 
@@ -252,12 +260,12 @@ test('trusted certificates with a matching common name but missing or wrong type
                 // On rejection even authentication must not be sent.
                 $executor = new RedisSocketExecutor($endpoint, tls: true, tlsCaFile: $ca,
                     password: $valid ? null : 'test-only-password');
-                $call = static fn () => $executor->execute('return {"ok"}', ['ipv6-tls'], [], true);
+                $call = static fn () => executeFixtureScript($executor, 'return {"ok"}', ['ipv6-tls'], [], true);
                 if ($valid) {
                     expect($call())->toBe(['ok']);
                     $executor->close();
                 } else {
-                    expectTlsConnectionFailure($call);
+                    expectTlsTransportFailure($call);
                 }
             }, $listen);
     }
@@ -280,12 +288,12 @@ test('absolute DNS endpoint retains its resolver name but verifies the undotted 
                 $executor = new RedisSocketExecutor($node, tls: true, tlsCaFile: $dir . '/ca.crt',
                     password: $valid ? null : 'test-only-password');
                 expect($executor->__debugInfo()['seed'])->toBe($node);
-                $call = static fn () => $executor->execute('return {"ok"}', ['ipv6-tls'], [], true);
+                $call = static fn () => executeFixtureScript($executor, 'return {"ok"}', ['ipv6-tls'], [], true);
                 if ($valid) {
                     expect($call())->toBe(['ok']);
                     $executor->close();
                 } else {
-                    expectTlsConnectionFailure($call);
+                    expectTlsTransportFailure($call);
                 }
             }, '127.0.0.1');
     }

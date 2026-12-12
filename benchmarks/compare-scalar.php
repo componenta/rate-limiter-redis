@@ -3,12 +3,13 @@
 declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/../tests/Support/ScriptFixture.php';
 require_once __DIR__ . '/../tests/Support/ControlledRedisClock.php';
 
 use Componenta\RateLimiter\BucketKey;
 use Componenta\RateLimiter\Policy\{FixedWindowPolicy, GcraPolicy, SlidingWindowCounterPolicy, TokenBucketPolicy};
-use Componenta\RateLimiter\Redis\RedisKeyspace;
-use Componenta\RateLimiter\Redis\Transport\RedisSocketExecutor;
+use Componenta\Redis\RedisKeyspace;
+use Componenta\Redis\Transport\RedisSocketExecutor;
 use Componenta\RateLimiter\Tests\TestClock;
 
 // Compare the scalar transition implementations on one disposable Redis
@@ -43,7 +44,7 @@ foreach ($scripts as $revision => $script) {
     // digest cache. Setup/capture commands use a third connection.
     $connections[$revision] = new RedisSocketExecutor($endpoint, commandTimeout: 10.0);
     $executors[$revision] = new ControlledRedisClock($connections[$revision], $clock);
-    $keys[$revision] = $space->key(BucketKey::from('scalar', $revision));
+    $keys[$revision] = $space->key(BucketKey::from('scalar', $revision)->digest);
 }
 $allKeys = array_values($keys);
 $fixed = new FixedWindowPolicy(9, 11);
@@ -114,13 +115,13 @@ try {
             $expectedState = [$hash, $ttl, $hash, $ttl];
             $latencies = ['baseline' => [], 'current' => []];
             for ($i = -5; $i < $samples; ++$i) {
-                if ($transport->execute($seed, $allKeys, [$initialBytes, $initialTtl], true) !== ['ok']) {
+                if (executeFixtureScript($transport, $seed, $allKeys, [$initialBytes, $initialTtl], true) !== ['ok']) {
                     throw new RuntimeException('Cannot seed scalar comparison.');
                 }
                 $order = $i % 2 === 0 ? ['baseline', 'current'] : ['current', 'baseline'];
                 foreach ($order as $revision) {
                     $start = hrtime(true);
-                    $result = $executors[$revision]->execute($scripts[$revision], [$keys[$revision]], $args, !$inspect);
+                    $result = executeFixtureScript($executors[$revision], $scripts[$revision], [$keys[$revision]], $args, !$inspect);
                     $elapsed = (hrtime(true) - $start) / 1000;
                     if ($result !== $expected) {
                         throw new RuntimeException("$algorithm/$name/$revision returned " . json_encode($result, JSON_THROW_ON_ERROR)
@@ -130,7 +131,7 @@ try {
                         $latencies[$revision][] = $elapsed;
                     }
                 }
-                if ($transport->execute($capture, $allKeys, [], false) !== $expectedState) {
+                if (executeFixtureScript($transport, $capture, $allKeys, [], false) !== $expectedState) {
                     throw new RuntimeException("$algorithm/$name persisted unexpected bytes or deadlines.");
                 }
                 ++$pairs;
@@ -151,7 +152,7 @@ try {
     printf("Verified %d paired scalar responses and persisted hashes/TTL (including warmup); timings include test-clock injection and Redis I/O.\n", $pairs);
 } finally {
     try {
-        $transport->execute($cleanup, $allKeys, [], true);
+        executeFixtureScript($transport, $cleanup, $allKeys, [], true);
     } finally {
         $transport->close();
         foreach ($connections as $connection) {
