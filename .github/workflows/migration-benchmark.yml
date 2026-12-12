@@ -1,0 +1,74 @@
+name: Paired Redis migration benchmark
+on:
+  push:
+    paths: ['src/**', 'resources/**', 'benchmarks/**', '.github/workflows/migration-benchmark.yml']
+  pull_request:
+    paths: ['src/**', 'resources/**', 'benchmarks/**', '.github/workflows/migration-benchmark.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      REDIS_ENDPOINT: '127.0.0.1:16379'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: componenta/rate-limiter-redis
+          ref: fe0329e99b2e12501adacdb9ca7ce6d0c849618b
+          path: .integration-rate-limiter-baseline
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: componenta/rate-limiter
+          ref: 1b0b0d43d8ce6b425286fc86b0d0beac0da2505d
+          path: .integration-core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: componenta/redis
+          ref: a22ada5e8ba8c0077f62d67ca4dc8962f410ecd2
+          path: .integration-redis
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          tools: composer:v2
+          coverage: none
+      - name: Verify exact sources and install one dependency environment
+        run: |
+          set -euo pipefail
+          test "$(git -C .integration-rate-limiter-baseline rev-parse HEAD)" = "fe0329e99b2e12501adacdb9ca7ce6d0c849618b"
+          test "$(git -C .integration-core rev-parse HEAD)" = "1b0b0d43d8ce6b425286fc86b0d0beac0da2505d"
+          test "$(git -C .integration-redis rev-parse HEAD)" = "a22ada5e8ba8c0077f62d67ca4dc8962f410ecd2"
+          cmp .integration-rate-limiter-baseline/resources/lua/transition.lua resources/lua/transition.lua
+          composer validate --strict
+          composer config --json repositories.unified-core '{"type":"path","url":".integration-core","options":{"symlink":false,"versions":{"componenta/rate-limiter":"1.0.0"}}}'
+          composer config --json repositories.unified-redis '{"type":"path","url":".integration-redis","options":{"symlink":false,"versions":{"componenta/redis":"1.0.0"}}}'
+          composer install --prefer-dist --no-interaction
+          diff -qr .integration-core/src vendor/componenta/rate-limiter/src
+          diff -qr .integration-redis/src vendor/componenta/redis/src
+          composer check-platform-reqs
+      - name: Start disposable standalone Redis
+        run: |
+          set -euo pipefail
+          docker run -d --name componenta-rl-migration --publish 127.0.0.1:16379:6379 redis:8.4 redis-server --save '' --appendonly no --maxmemory-policy noeviction
+          for attempt in $(seq 1 30); do
+            if docker exec componenta-rl-migration redis-cli ping | grep -qx PONG; then break; fi
+            sleep 1
+          done
+          docker exec componenta-rl-migration redis-cli ping | grep -qx PONG
+          docker exec componenta-rl-migration redis-server --version
+          php -v
+      - name: Compare exact old and new transports
+        run: python3 benchmarks/compare-redis-migration.py rate-limiter-redis-migration-benchmark.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rate-limiter-redis-migration-benchmark
+          path: rate-limiter-redis-migration-benchmark.json
+          retention-days: 30
+      - if: always()
+        run: docker rm -fv componenta-rl-migration || true

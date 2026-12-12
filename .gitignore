@@ -5,3 +5,5 @@
 
 /.integration-core/
 /.integration-redis/
+/.integration-rate-limiter-baseline/
+/rate-limiter-redis-migration-benchmark.json
