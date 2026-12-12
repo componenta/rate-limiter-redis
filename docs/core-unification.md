@@ -29,4 +29,15 @@ The eight duplicated files (RedisKeyspace, RedisScriptExecutorInterface, RedisSo
 | Coverage and mutation | Remaining adapter PHP: 99.0% line coverage; Pest mutation 99.72% (723 tested, 2 uncovered out of 725; local pre-dispatch invalid-argument branch is exercised by separate cluster scenarios). Original thresholds 95%/90% unchanged. The scope excludes shared Redis source. |
 | Stress and performance | Existing quality benchmarks completed, including paired Lua comparisons. Stress: 480,000 operations / 8 workers / 30 rounds, 16,860 ops/s, quota invariants preserved. No controlled before/after migration benchmark. |
 
-The tests and benchmarks were adapted to the common API; existing direct transport diagnostics remain pinned-dependency regressions and use shared internal classes only as test fixtures where the former low-level admin fixture was used. The production API has no legacy aliases. No release or merge to main. Core Redis coverage and mutation remain separate acceptance gates. 
+The tests and benchmarks were adapted to the common API; existing direct transport diagnostics remain pinned-dependency regressions and use shared internal classes only as test fixtures where the former low-level admin fixture was used. The production API has no legacy aliases. No release or merge to main. Core Redis coverage and mutation remain separate acceptance gates.
+
+## Paired shared Redis migration benchmark — 2026-12-12
+
+[CI 48976483110](https://github.com/componenta/rate-limiter-redis/actions/runs/48976483110), revision 09587f4, compared exact pre-migration adapter fe0329e99b2e12501adacdb9ca7ce6d0c849618b against the migrated source using one common pinned Rate Limiter core and Redis dependency environment. PHP 8.4.28, Redis 8.4.10, standalone loopback. CI verifies the same Lua bytes with cmp. The comparison uses the fixed-window policy, one-key and sixteen-key weighted batch acceptance paths; each trial uses fresh keys, 50 warmup operations and 500 measured operations, five alternating-order pairs per profile. Every result is checked against an independent expected remaining quota for every key; final inspection and reset are verified. There were 10,000 measured operations, plus setup and cleanup.
+
+| Batch size | Baseline p50/p95/p99 (us) | Migrated p50/p95/p99 (us) | Median paired mean latency ratio |
+| ---: | --- | --- | ---: |
+| 1 | 129.133 / 150.357 / 169.350 | 123.235 / 159.171 / 173.047 | 0.8909 |
+| 16 | 343.052 / 390.405 / 405.555 | 327.214 / 368.083 / 388.213 | 1.0013 |
+
+Percentiles are medians of trial percentiles. The single-key paired mean ratio is 0.8909, but individual ratios ranged 0.8268–1.1740 and its upper tail percentiles increased; no robust acceleration claim follows from this sample. The 16-key paired mean ratio is approximately unchanged (0.13% higher), with lower median trial percentiles. Full paired observations are in the workflow JSON artifact. The scope is successful fixed-window debits, not all policies, contention, cluster routing or production performance. No threshold or source behavior was changed. All changes remain in the existing unification branch.
