@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/Support/ScriptFixture.php';
 
-use Componenta\RateLimiter\{BucketKey, RateLimitBatch, RateLimitCharge};
+use Componenta\RateLimiter\{AtomicMultiBucketBackendInterface, BucketKey, RateLimitBatch, RateLimitCharge};
 use Componenta\RateLimiter\Exception\{BackendCapacityException, BackendFailureException, IndeterminateOperationException, PolicyMismatchException, UnsupportedPolicyException};
 use Componenta\RateLimiter\Policy\{FixedWindowPolicy, SlidingWindowLogPolicy};
 use Componenta\RateLimiter\Redis\{RedisAtomicBackend, RedisBackend, RedisBackendOptions};
@@ -33,9 +33,10 @@ test('canonical keyspace and cluster slot vectors', function (): void {
     expect(fn () => new RedisBackend(new RecordingExecutor(), new RedisKeyspace('wrong{tag}')))->toThrow(InvalidArgumentException::class);
 });
 
-test('protocol preserves the core policy identity and distinguishes inspection', function (): void {
+test('both backends preserve the single-bucket protocol and their distinct capabilities', function (string $backendClass, bool $atomic): void {
     $executor = new RecordingExecutor();
-    $backend = new RedisBackend($executor);
+    $backend = new $backendClass(executor: $executor);
+    expect($backend instanceof AtomicMultiBucketBackendInterface)->toBe($atomic);
     $policy = new FixedWindowPolicy(3, 1000);
     $key = BucketKey::from('api', 'user');
     $result = $backend->consume($key, $policy, 1);
@@ -46,7 +47,14 @@ test('protocol preserves the core policy identity and distinguishes inspection',
     $executor->reply = ['ok', '2', '1000'];
     expect($backend->inspect($key, $policy)->remaining)->toBe(2)
         ->and($executor->calls[1][2])->toBeFalse();
-});
+
+    $executor->reply = ['ok'];
+    $backend->reset($key, $policy);
+    expect($executor->calls[2][2])->toBeTrue();
+})->with([
+    'single bucket' => [RedisBackend::class, false],
+    'atomic batch' => [RedisAtomicBackend::class, true],
+]);
 
 test('invalid input and unsupported policy are rejected before I/O', function (): void {
     $executor = new RecordingExecutor();
