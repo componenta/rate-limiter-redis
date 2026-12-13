@@ -70,6 +70,8 @@ test('neutral transport errors retain the Rate Limiter domain classification and
         ->and($observed->getPrevious())->toBe($failure);
 })->with([
     'known refusal' => [new RedisNotExecutedException('Not sent.'), false, BackendFailureException::class],
+    'local consume refusal' => [new InvalidArgumentException('Local configuration.'), false, UnsupportedPolicyException::class],
+    'local inspect refusal' => [new InvalidArgumentException('Local configuration.'), true, UnsupportedPolicyException::class],
     'capacity' => [new RedisNotExecutedException('Capacity.', 'OOM'), false, BackendCapacityException::class],
     'cross slot' => [new RedisNotExecutedException('Cross-slot.', 'CROSSSLOT'), false, UnsupportedPolicyException::class],
     'uncertain mutation' => [new RedisIndeterminateException('Lost reply.'), false, IndeterminateOperationException::class],

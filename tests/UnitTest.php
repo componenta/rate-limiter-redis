@@ -8,7 +8,7 @@ use Componenta\RateLimiter\{AtomicMultiBucketBackendInterface, BucketKey, RateLi
 use Componenta\RateLimiter\Exception\{BackendCapacityException, BackendFailureException, IndeterminateOperationException, PolicyMismatchException, UnsupportedPolicyException};
 use Componenta\RateLimiter\Policy\{FixedWindowPolicy, SlidingWindowLogPolicy};
 use Componenta\RateLimiter\Redis\{RedisAtomicBackend, RedisBackend, RedisBackendOptions};
-use Componenta\Redis\{RedisKeyspace, RedisScriptExecutorInterface};
+use Componenta\Redis\{RedisKeyspace, RedisScript, RedisScriptExecutorInterface};
 use Componenta\Redis\RedisHashSlot;
 use Componenta\Redis\Transport\RedisSocketExecutor;
 
@@ -16,9 +16,11 @@ final class RecordingExecutor implements RedisScriptExecutorInterface
 {
     public array $reply = ['ok', '1', '0', '2', '1000'];
     public array $calls = [];
+    public RedisScript $script;
 
-    public function executeScript(\Componenta\Redis\RedisScript $script, array $keys, array $arguments, \Componenta\Redis\RedisOperationEffect $effect): array
+    public function executeScript(RedisScript $script, array $keys, array $arguments, \Componenta\Redis\RedisOperationEffect $effect): array
     {
+        $this->script = $script;
         $this->calls[] = [$keys, $arguments, $effect === \Componenta\Redis\RedisOperationEffect::MayMutate];
         return $this->reply;
     }
@@ -55,6 +57,29 @@ test('both backends preserve the single-bucket protocol and their distinct capab
     'single bucket' => [RedisBackend::class, false],
     'atomic batch' => [RedisAtomicBackend::class, true],
 ]);
+
+test('single and atomic backends reuse the packaged script while keeping their executors and keys separate', function (): void {
+    $single = new RecordingExecutor();
+    $atomic = new RecordingExecutor();
+    $atomic->reply = ['ok', '1', '0', '2', '1000', '1', '1000'];
+    $backend = new RedisBackend($single, new RedisKeyspace('single'));
+    $batchBackend = new RedisAtomicBackend($atomic, new RedisKeyspace('batch', 'quota'));
+    $policy = new FixedWindowPolicy(3, 1000);
+    $user = RateLimitCharge::from('api', 'user', $policy);
+    $tenant = RateLimitCharge::from('api', 'tenant', $policy, 2);
+
+    $backend->consume($user->key, $policy, $user->cost);
+    $result = $batchBackend->consumeMany(new RateLimitBatch($user, $tenant));
+
+    expect($result->accepted)->toBeTrue()
+        ->and(array_column($result->snapshots, 'remaining'))->toBe([2, 1])
+        ->and(array_column($single->calls, 0))->toBe([['single:' . $user->key->digest]])
+        ->and(array_column($atomic->calls, 0))->toBe([[
+            'batch:{quota}:' . $user->key->digest,
+            'batch:{quota}:' . $tenant->key->digest,
+        ]])
+        ->and($atomic->script)->toBe($single->script);
+});
 
 test('invalid input and unsupported policy are rejected before I/O', function (): void {
     $executor = new RecordingExecutor();
