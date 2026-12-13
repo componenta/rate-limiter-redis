@@ -1,6 +1,6 @@
 # Rate Limiter core integration
 
-The branch checks the Redis adapter against the same candidate core used by HTTP Throttle: `1b0b0d43d8ce6b425286fc86b0d0beac0da2505d` from `componenta/rate-limiter`. The current core branch adds the local filesystem backend, shares its time conversion with the in-memory backend, and separates the fixed-window-only conformance subset from the full five-policy suite. No Redis production code or public contract is changed here.
+The branch checks the Redis adapter against the same candidate core used by HTTP Throttle: `1b0b0d43d8ce6b425286fc86b0d0beac0da2505d` from `componenta/rate-limiter`. The pinned core adds the local filesystem backend, shares its time conversion with the in-memory backend, and separates the fixed-window-only conformance subset from the full five-policy suite. The initial core integration changed no Redis production code or public contract; subsequent sections record the shared Redis migration and consumer follow-ups.
 
 ## Verification matrix
 
@@ -10,7 +10,7 @@ The candidate is installed as a root-only Composer path repository with explicit
 
 The existing real Redis conformance tests invoke `BackendConformance::run()` and `runAtomic()` where supported, and compare weighted operations, inspection, reset and batch results with the actual PHP in-memory backend. This is cross-package behavioral evidence, not merely an autoload or version check. The core's fixed-window-only subset is not substituted for the full suite.
 
-## Acceptance
+## Initial core acceptance
 
 Previous published graph: [CI](https://github.com/componenta/rate-limiter-redis/actions/runs/48206879759) on `3272e49c1d29a6971960ae249c7c213172ac32e2` passed. The new exact-source matrix requires its own successful CI result before acceptance. No test exclusions, lowered quality thresholds, source changes, main merge or release are authorized by this change.
 
@@ -137,3 +137,150 @@ Independent ordinary source/test review found no blocker in public quota
 oracles, both transport directions, cleanup ownership, explicit discovery or
 the Redis-version CI conditions. Atomic runtime acceptance remains the
 separate Redis 8.4 CI gate; review is not counted as executing that profile.
+
+## Reuse of the packaged script — 2026-12-13
+
+The preceding interoperability revision
+`4c4d5057e8900f8a5e76f7ce6ba276622e432969` passed
+[CI 49026956349](https://github.com/componenta/rate-limiter-redis/actions/runs/49026956349):
+all 20 jobs, including the twelve PHP/Redis/core combinations and real topology
+profiles. Its quality run passed 406 cases / 37,903 assertions with 19
+environment skips and 99.3% PHP line coverage. The complete PHP mutation result
+was 725/725 detected, with no uncovered, untested or timeout entries. These are
+the parent revision's results; the changed source requires its own CI run.
+
+### Change and lifetime
+
+Each Engine previously loaded the same 25,229-byte packaged Lua file and
+created its own RedisScript. A single function-local static value now retains
+the first successfully constructed script. The shared value is a final readonly
+RedisScript containing only a source string and a boolean. Executor, keyspace,
+options and quota state stay outside that value. Both regular and atomic
+backends use it; the entry count is constant and does not grow with tenants.
+
+Keyspace validation still runs before cache access. The null-coalescing
+assignment stores the value only after source loading and construction succeed;
+an initial failure leaves the slot empty and a subsequent constructor can
+retry. This failure-order conclusion comes from source review, not a separate
+runtime fault against the packaged file. The general ScriptSource loader
+remains uncached.
+
+After the first successful load, new backends in the same PHP execution reuse
+those bytes. Replacing or deleting the packaged file during that execution no
+longer affects later constructors. Restart long-lived workers after updating
+the package. Ordinary PHP requests have separate userland state and do not
+share this cache across requests. There is no public cache/reset API.
+
+The only production edit is the local static and cached assignment in Engine.
+Public signatures, options, keyspace grammar, error mapping and Lua are
+unchanged. Engine SHA256 changes from
+`10e993ebb4a5952567884b07dbbef8a3a430da33364925391568c95ccb04e458` to
+`ebc8b813786deee0dd35282c681a8ce145e773f5a9300a32956d68c5e25bd4e3`.
+Lua remains
+`1a8101dffe91ab42296e703faee0903657025f87bc36c5e22d7eafe85d79918b`.
+
+### Existing behavior before and after
+
+The same existing Pest cases ran before and after the edit, with identical
+assertion counts and skipped-case names. This is a GREEN baseline, measured
+refactor, and GREEN acceptance; no historical production RED is claimed.
+
+| Local gate | Baseline | Candidate |
+| --- | ---: | ---: |
+| UnitTest and RedisMigrationTest | 212 passed / 13,475 assertions | 212 passed / 13,475 assertions |
+| Complete default suite | 369 passed / 28,396 assertions; 56 skips | 369 passed / 28,396 assertions; 56 skips |
+| Ordinary Predis interoperability | 2 passed / 18 assertions | 2 passed / 18 assertions |
+
+Runtime: PHP 8.5.13, Pest 4.7.8, PHPUnit 12.5.33, PHPStan 2.4.0, Predis 3.8.0
+and an owned loopback Redis 7.4.2 with atomic mode disabled. The 425 collected
+default cases include 56 explicit skips: 33 need Redis 8.4; four need the admin
+opt-in; five need cluster/failover; two need replication; one needs the AOF
+restart job; ten need TLS fixtures; one needs unavailable posix_kill. The
+atomic Predis profile retains its real Redis 8.4 CI requirement.
+
+Candidate PHPStan MAX, strict production/disposable Composer validation,
+platform requirements, PHP benchmark syntax and git diff checks passed. All
+installed shared Redis source files matched
+`5b6419b56e24c0f20a1b9b9a358cb052ba431882`; all 36 core source files and both
+imported conformance fixtures matched
+`1b0b0d43d8ce6b425286fc86b0d0beac0da2505d`. Production dependencies, test
+assertions and fixtures were not changed for this optimization. Existing
+conformance cases alternate instances with different limits, while the
+migration suite checks physical keys, exact Lua bytes and operation effects.
+
+### Reproducible constructor measurement
+
+[compare-construction.py](../benchmarks/compare-construction.py) uses
+[constructor-sample.php](../benchmarks/constructor-sample.php) to compare two
+complete source/resource trees with one Composer dependency environment and
+one PHP executable. Prepare the baseline from the parent revision above, then
+run from the candidate checkout:
+
+```sh
+python3 benchmarks/compare-construction.py "$BENCH_BASELINE_ROOT" . \
+  vendor/autoload.php --php php --rounds 9 --iterations 5000 \
+  > constructor-report.json
+```
+
+The worker selects only the requested adapter source, including with an
+authoritative Composer class map. It rejects preloaded adapter definitions and
+missing owned classes; the driver rejects different source/resource inventories
+and different packaged Lua bytes. Independent controls reproduced an initial
+prototype's fallback to another Engine on an incomplete source tree, then
+confirmed rejection after the harness was repaired. A complete baseline still
+loads its own Engine even when Composer maps to the candidate. These controls
+concern benchmark provenance and are not added to the library's Pest counts.
+
+The final harness ran nine alternating pairs, 5,000 constructions per batch,
+in fresh PHP 8.5.13 CLI processes. CLI OPcache, JIT and coverage were disabled.
+Class definitions load before measurement. Prepared input contexts are outside
+timing; the default profile includes construction of default keyspace/options.
+The warm loop includes replacing and releasing the previous instance.
+
+| Warm profile | Backend | Baseline median batch mean, ns | Candidate median batch mean, ns |
+| --- | --- | ---: | ---: |
+| Prepared inputs | Regular | 2690.2730 | 244.9454 |
+| Prepared inputs | Atomic | 2727.3604 | 250.6578 |
+| Default inputs | Regular | 2941.9300 | 564.1454 |
+| Default inputs | Atomic | 2988.8322 | 566.4110 |
+
+These are medians of batch means, not percentiles of individual calls. First
+construction medians were 113,940 and 117,686 ns; initial construction did not
+show an improvement. The OS file cache was not flushed, so this is not a
+disk-cold startup measurement. Constructor modes reject any executor call.
+Eight separate public inspect controls check distinct backend contexts and
+literal quota snapshots; both variants emitted identical script bytes,
+reservation flags, keys, arguments and operation effects.
+
+| Retained backend objects | Baseline PHP allocation increment, bytes | Candidate increment, bytes |
+| ---: | ---: | ---: |
+| 1 | 29,632 | 30,040 |
+| 64 | 1,852,712 | 41,744 |
+| 256 | 7,412,264 | 80,912 |
+| 512 | 14,828,072 | 136,208 |
+
+Memory is measured with memory_get_usage(false), including retention from one
+discarded warmup, with prepared input objects outside the increment. It is not
+RSS. The candidate uses 408 more bytes for a single live backend in this
+fixture; sharing benefits multiple live backends. After release it retains
+about 29 KB more than baseline until PHP userland state ends. Both variants
+still show another 8,192-byte increment after release in the 512-object sample,
+so zero-growth or leak-freedom is not inferred.
+
+The JSON output retains every timing pair, memory sample, runtime setting and
+source SHA256, and checks unchanged sources after measurement. The final raw
+report SHA256 is
+`1980cfacedd84b94de5dc3d28010d7ec49f8d33e1d6e9bc2082faec58d7c1374`.
+This establishes a reduction in repeated CLI construction and retained PHP
+allocations for multiple backends. It establishes no consume, Redis/network,
+FPM request or production throughput improvement. No performance threshold is
+introduced; operation latency remains the existing round-trip benchmark's
+separate scope.
+
+PHP Pro 1.1.3, Pest Testing 1.4.5, Design Software Interfaces 1.1.1 and the
+verified original TDD snapshot guided the refactor and ownership review.
+Independent ordinary reviews accepted the immutable cache boundary, existing
+behavioral coverage and repaired benchmark provenance. Coverage, mutation,
+Redis 8.4 and topology acceptance remain the unchanged published CI gates.
+All changes remain on refactor/unify-throttle-rate-limiter; no main merge or
+release was performed.

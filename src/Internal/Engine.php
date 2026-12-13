@@ -27,7 +27,8 @@ final class Engine
         }
         // The packaged script uses pcall for Redis commands and returns domain
         // failures as arrays; reserved transport errors are not script results.
-        $this->script = new RedisScript(
+        static $script = null;
+        $this->script = $script ??= new RedisScript(
             ScriptSource::load(__DIR__ . '/../../resources/lua/transition.lua'),
             reservesTransportErrors: true,
         );
