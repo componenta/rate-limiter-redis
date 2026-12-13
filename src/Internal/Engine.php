@@ -367,9 +367,8 @@ final class Engine
             $keys[] = $this->keyspace->key($charge->key->digest);
             array_push($arguments, $algorithm, $policy->fingerprint, (string) $policy->capacity, (string) $p, (string) $q, (string) $charge->cost);
         }
-        if (count(array_unique($keys)) !== count($keys)) {
-            throw new \InvalidArgumentException('Batch must contain distinct buckets.');
-        }
+        // Public entry points supply one charge or a validated RateLimitBatch.
+        // Its distinct canonical digests stay distinct under the fixed keyspace prefix.
         $mutating = $operation !== 'inspect';
         try {
             $response = $this->executor->executeScript(

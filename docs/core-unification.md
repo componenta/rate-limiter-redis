@@ -284,3 +284,95 @@ behavioral coverage and repaired benchmark provenance. Coverage, mutation,
 Redis 8.4 and topology acceptance remain the unchanged published CI gates.
 All changes remain on refactor/unify-throttle-rate-limiter; no main merge or
 release was performed.
+
+## Validated batch uniqueness — 2026-12-13
+
+The public backends already establish distinct canonical bucket digests before
+the internal engine builds Redis keys. Their scalar operations construct one
+RateLimitCharge; the only multi-input method is RedisAtomicBackend::consumeMany,
+which accepts a final readonly RateLimitBatch. Its constructor rejects repeated
+digests, including different policies for the same bucket, and native restoration
+validates its fields and calls that constructor again. Charges and bucket keys
+are also final readonly values with validated restoration. The immutable shared
+RedisKeyspace adds one fixed prefix to every digest, an injective mapping within
+one backend.
+
+Read-only review compared RateLimitBatch, RateLimitCharge, BucketKey and
+AtomicMultiBucketBackendInterface in the core's stable v1.0.0 Git object
+29ba06fe1f2d8d50e9bb3113306c61e691f5c4df, CI pin
+1b0b0d43d8ce6b425286fc86b0d0beac0da2505d and the installed runtime. All four
+files are byte-identical across those sources. The path fixture's version
+metadata is not evidence of a separate release. The constructor/restore and
+fixed-prefix invariants hold in the existing ^1.0 dependency floor.
+
+The candidate removes only Engine::run's repeated array_unique key traversal
+and records the public-input invariant at that point. Internal raw-array entry
+points are not the supported consumer API. Batch-size, cost, supported-policy,
+resource/horizon and reply validation remain in place. Public signatures,
+Lua bytes, persisted records, dependencies and workflow gates are unchanged.
+The exact Engine SHA256 is
+92f96b004708450752200a64ac33513883c7ad28c25f36a014f15d6f09b37cb2;
+its preceding fec0a4e08394a239a1753eea01380e894902c0c0 source is
+ebc8b813786deee0dd35282c681a8ce145e773f5a9300a32956d68c5e25bd4e3.
+
+The unchanged public unit suite and real non-atomic Predis/socket integration
+passed 196 cases / 13,447 assertions both before and after the scratch candidate.
+The candidate used a separately selected complete adapter source tree with a
+physical Engine-path check, rather than silently falling back to Composer's
+installed adapter. These are GREEN baseline/candidate results; no historical
+RED or functional bug fix is claimed.
+
+After copying the byte-identical candidate to the real checkout, final local
+acceptance on PHP 8.5.13 and owned loopback Redis 7.4.2 passed 369 cases /
+28,396 assertions, PHPStan and strict Composer validation. The separate real
+Predis/socket interoperability profile passed two cases / 18 assertions.
+The 56 skipped default-suite cases exactly match the earlier accepted skip
+name multiset: 33 need Redis 8.4 capability, ten TLS fixtures, five cluster or
+failover topology, four administrative opt-ins, two replication topology plus
+admin opt-in, one two-phase AOF restart and one unavailable POSIX-signal
+capability. They are not passes; broader runtime/server/topology coverage
+remains part of the unchanged exact-candidate CI. Tracked inputs stayed stable
+during the gates. Source/tests/configuration of the shared dependencies were
+not altered for this acceptance.
+
+One fixed-protocol comparison measures the public consumeMany denial path
+with prepared, valid, distinct fixed-window charges and a bounded external
+executor response fixture. The real backend, core value objects and result
+validation execute normally. There is no Redis I/O in this benchmark.
+Nine alternating pairs for each of the 1/16/128-bucket profiles produced
+54 fresh PHP processes and 162 timed batches on PHP 8.5.13 CLI, with JIT,
+CLI OPcache and coverage disabled. Independent keys/ARGV/Lua/effect and public
+result oracles run outside the timers. The interval includes loop/assignment,
+replacement of results and the same bounded executor capture/return work.
+
+| Distinct buckets | Median paired candidate/baseline | Full paired range | Candidate faster |
+| --- | --- | --- | --- |
+| 1 | 0.971031 | 0.796964–1.122248 | 5/9 |
+| 16 | 0.972160 | 0.914451–1.227886 | 6/9 |
+| 128 | 0.897595 | 0.760848–1.043773 | 7/9 |
+
+The 128-bucket profile shows an observed favorable paired median, about 10.2%
+lower elapsed time, with two contrary pairs. The small profiles do not establish
+a stable speed improvement. For one bucket, the separate process medians are
+1,842.2958 ns and 1,888.1124 ns; their ratio is a different statistic from the
+median paired ratio. Host scheduling, scaling and temperature are uncontrolled.
+No confidence interval, speed threshold, timing-driven test, memory measurement,
+Redis-latency claim or universal production improvement is introduced. There
+was one complete series, without tuning or rerunning unfavorable results.
+
+The [portable harness and method](../benchmarks/consume-many.md) and
+[complete timing projection](evidence/consume-many-comparison-2026-12-13.json)
+preserve the measured source identities and every process/sample/pair. The full
+raw-report SHA256 is
+2eb2a33421c0e4d265d9ebbfcf6ba603517a23a600a3f6fec857aee56aae0401.
+The production Engine and published executable harness are byte-identical to
+the measured files. This is separate evidence from real Redis behavior tests.
+
+PHP Pro, Pest Testing, the verified original TDD snapshot and Design Software
+Interfaces guided the contract and provenance reviews. No tests assert private
+method calls, internal object identity or an allocation count to force a
+mutation score. Removing production code changes the generated source scope;
+the normal exact-candidate CI must provide its own coverage and mutation counts.
+No local mutation replay, exclusion, weakened gate or manual detection credit
+is used. Work remains on refactor/unify-throttle-rate-limiter; no main merge or
+release is performed.
