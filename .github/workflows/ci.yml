@@ -12,10 +12,7 @@ jobs:
         php: ['8.4', '8.5']
         redis: ['7.0', '7.4', '8.4']
         core: >-
-          ${{ fromJSON(contains(
-            fromJSON('["refactor/unify-throttle-rate-limiter","refactor/shared-contracts-20261212"]'),
-            github.head_ref || github.ref_name
-          ) && '["stable","unified"]' || '["stable"]') }}
+          ${{ fromJSON((github.head_ref || github.ref_name) == 'refactor/shared-contracts-20261212' && '["stable","unified"]' || '["stable"]') }}
     services:
       redis:
         image: redis:${{ matrix.redis }}
