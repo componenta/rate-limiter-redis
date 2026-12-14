@@ -4,8 +4,7 @@ The branch checks the Redis adapter against the same candidate core used by HTTP
 
 ## Verification matrix
 
-Pushes and pull requests from `refactor/unify-throttle-rate-limiter` and
-`refactor/shared-contracts-20261212` run the adapter suite and PHPStan against
+Pushes and pull requests from `dev` run the adapter suite and PHPStan against
 both the published and pinned cores. Other branches use the published core.
 The matrix covers PHP 8.4 and 8.5 with Redis 7.0, 7.4 and 8.4. The atomic
 batch integration tests require Redis 8.4. CI and the paired migration
