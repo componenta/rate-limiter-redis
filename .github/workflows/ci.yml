@@ -1,8 +1,8 @@
 name: CI
 on: [push, pull_request]
 env:
-  RATE_LIMITER_SOURCE_SHA: '1b0b0d43d8ce6b425286fc86b0d0beac0da2505d'
-  REDIS_SOURCE_SHA: '4f0c9395fda6cee4350c021c65e17c5da55488e4'
+  RATE_LIMITER_SOURCE_SHA: '30bc83d75e95fc91e803c6cc8d862772292ef198'
+  REDIS_SOURCE_SHA: '54d4bc2b6a64140afaec04ff4ed1cb890c1948e5'
 jobs:
   integration:
     runs-on: ubuntu-latest
@@ -61,13 +61,13 @@ jobs:
           set -euo pipefail
           test "$(git -C .integration-core rev-parse HEAD)" = "$RATE_LIMITER_SOURCE_SHA"
           composer validate --strict
-          composer config --json repositories.unified-core '{"type":"path","url":".integration-core","options":{"symlink":false,"versions":{"componenta/rate-limiter":"1.0.0"}}}'
+          composer config --json repositories.unified-core '{"type":"path","url":".integration-core","options":{"symlink":false,"versions":{"componenta/rate-limiter":"1.1.0"}}}'
           composer update --no-interaction --prefer-dist --no-progress
           php -r '
               $lock = json_decode(file_get_contents("composer.lock"), true, flags: JSON_THROW_ON_ERROR);
               $packages = array_column($lock["packages"], null, "name");
               $core = $packages["componenta/rate-limiter"] ?? null;
-              if ($core === null || $core["version"] !== "1.0.0" || ($core["dist"]["type"] ?? null) !== "path" || ($core["dist"]["url"] ?? null) !== ".integration-core") {
+              if ($core === null || $core["version"] !== "1.1.0" || ($core["dist"]["type"] ?? null) !== "path" || ($core["dist"]["url"] ?? null) !== ".integration-core") {
                   throw new RuntimeException("Expected the pinned local core fixture.");
               }
               if (($lock["minimum-stability"] ?? null) !== "stable" || !empty($lock["stability-flags"]) || !empty($lock["aliases"])) {

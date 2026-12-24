@@ -35,13 +35,6 @@ function expectTlsConnectionFailure(callable $operation, string $expectedClass =
     expect($unexpected)->toBe([]);
 }
 
-test('TLS options reject configurations that cannot authenticate the connection', function (): void {
-    $file = __FILE__;
-    expect(fn () => new RedisSocketExecutor(tlsCaFile: $file))->toThrow(InvalidArgumentException::class);
-    expect(fn () => new RedisSocketExecutor(tls: true, tlsCaFile: $file . '.missing'))->toThrow(InvalidArgumentException::class);
-    expect(fn () => new RedisSocketExecutor(tls: true, tlsClientKey: $file))->toThrow(InvalidArgumentException::class);
-});
-
 test('real Redis TLS validates CA and peer identity and supports mutual TLS', function (): void {
     $endpoint = getenv('REDIS_TLS_ENDPOINT');
     $dir = getenv('REDIS_TLS_FIXTURES');

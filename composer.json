@@ -6,11 +6,11 @@
     "require": {
         "php": "^8.4",
         "php-64bit": "*",
-        "componenta/rate-limiter": "^1.0",
+        "componenta/rate-limiter": "^1.1",
         "componenta/redis": "^1.0"
     },
     "require-dev": {
-        "pestphp/pest": "^4.0",
+        "pestphp/pest": "^4.0 || ^5.5",
         "phpstan/phpstan": "^2.1",
         "predis/predis": "^3.8"
     },
@@ -41,6 +41,12 @@
         "sort-packages": true,
         "allow-plugins": {
             "pestphp/pest-plugin": true
+        }
+    },
+    "extra": {
+        "branch-alias": {
+            "dev-main": "2.0.x-dev",
+            "dev-dev": "2.0.x-dev"
         }
     }
 }
