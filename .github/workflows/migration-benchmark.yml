@@ -8,8 +8,8 @@ on:
 permissions:
   contents: read
 env:
-  RATE_LIMITER_SOURCE_SHA: '1b0b0d43d8ce6b425286fc86b0d0beac0da2505d'
-  REDIS_SOURCE_SHA: '4f0c9395fda6cee4350c021c65e17c5da55488e4'
+  RATE_LIMITER_SOURCE_SHA: '531cdd3a5550c4c87212d8d1b57dfa78caf5c5cd'
+  REDIS_SOURCE_SHA: '63d6370e2bcdf9c7562dfbcdf1564c0fadbd05a9'
 jobs:
   compare:
     runs-on: ubuntu-latest
@@ -49,7 +49,7 @@ jobs:
           test "$(git -C .integration-redis rev-parse HEAD)" = "$REDIS_SOURCE_SHA"
           cmp .integration-rate-limiter-baseline/resources/lua/transition.lua resources/lua/transition.lua
           composer validate --strict
-          composer config --json repositories.unified-core '{"type":"path","url":".integration-core","options":{"symlink":false,"versions":{"componenta/rate-limiter":"1.0.0"}}}'
+          composer config --json repositories.unified-core '{"type":"path","url":".integration-core","options":{"symlink":false,"versions":{"componenta/rate-limiter":"1.1.0"}}}'
           composer config --json repositories.unified-redis '{"type":"path","url":".integration-redis","options":{"symlink":false,"versions":{"componenta/redis":"1.0.0"}}}'
           composer install --prefer-dist --no-interaction
           diff -qr .integration-core/src vendor/componenta/rate-limiter/src
