@@ -1,8 +1,8 @@
 name: CI
 on: [push, pull_request]
 env:
-  RATE_LIMITER_SOURCE_SHA: '30bc83d75e95fc91e803c6cc8d862772292ef198'
-  REDIS_SOURCE_SHA: '54d4bc2b6a64140afaec04ff4ed1cb890c1948e5'
+  RATE_LIMITER_SOURCE_SHA: '531cdd3a5550c4c87212d8d1b57dfa78caf5c5cd'
+  REDIS_SOURCE_SHA: '63d6370e2bcdf9c7562dfbcdf1564c0fadbd05a9'
 jobs:
   integration:
     runs-on: ubuntu-latest
